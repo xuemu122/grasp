@@ -7,8 +7,8 @@ import numpy as np
 import yaml
 import time
 import json
-import os
 import argparse
+import os
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, Dict, Tuple
@@ -18,92 +18,16 @@ from ultralytics import YOLO
 # EasyOCR 只在显式启用时延迟加载，默认识别流程不引入 OCR 开销。
 
 
-# 彩色传感器曝光/白平衡（可用环境变量覆盖）
-# CAMERA_EXPOSURE_MODE: auto(硬件自动) | adaptive(软件动态调曝光) | manual(固定)
-CAMERA_AUTO_EXPOSURE = os.getenv("CAMERA_AUTO_EXPOSURE", "0").strip().lower() in ("1", "true", "yes", "on")
-CAMERA_EXPOSURE_MODE = os.getenv("CAMERA_EXPOSURE_MODE", "auto" if CAMERA_AUTO_EXPOSURE else "manual").strip().lower()
-CAMERA_EXPOSURE_US = float(os.getenv("CAMERA_EXPOSURE_US", "4000"))
-CAMERA_AUTO_WB = os.getenv("CAMERA_AUTO_WB", "0").strip().lower() in ("1", "true", "yes", "on")
-CAMERA_GAIN = float(os.getenv("CAMERA_GAIN", "50"))
-# adaptive 模式参数：目标亮度、死区、调整间隔、曝光上下限与调整幅度
+# 彩色相机软件动态曝光（CAMERA_EXPOSURE_MODE=adaptive 时生效）
+# 参数与 f26b137 版本保持一致
 CAMERA_ADAPT_TARGET = float(os.getenv("CAMERA_ADAPT_TARGET", "110"))
 CAMERA_ADAPT_DEADBAND = float(os.getenv("CAMERA_ADAPT_DEADBAND", "15"))
 CAMERA_ADAPT_INTERVAL_S = float(os.getenv("CAMERA_ADAPT_INTERVAL_S", "60"))
 CAMERA_EXPOSURE_MIN = float(os.getenv("CAMERA_EXPOSURE_MIN", "100"))
 CAMERA_EXPOSURE_MAX = float(os.getenv("CAMERA_EXPOSURE_MAX", "15000"))
-# 单次调整幅度：后台周期调整 / 识别前快速收敛；指数越大越接近线性
 CAMERA_ADAPT_STEP_PERIODIC = float(os.getenv("CAMERA_ADAPT_STEP_PERIODIC", "2.0"))
 CAMERA_ADAPT_STEP_PRECAPTURE = float(os.getenv("CAMERA_ADAPT_STEP_PRECAPTURE", "3.0"))
 CAMERA_ADAPT_PRECAPTURE_ITERS = max(1, int(os.getenv("CAMERA_ADAPT_PRECAPTURE_ITERS", "4")))
-CAMERA_ADAPT_EXPONENT = float(os.getenv("CAMERA_ADAPT_EXPONENT", "0.9"))
-
-
-def apply_color_sensor_options(profile):
-    """设置彩色相机的曝光/白平衡/增益，返回彩色 sensor（供动态曝光使用）。"""
-    try:
-        import pyrealsense2 as rs
-    except ImportError:
-        return None
-    try:
-        sensors = profile.get_device().query_sensors()
-    except Exception as exc:
-        print(f"[相机][警告] 读取传感器失败: {exc}")
-        return None
-
-    def _looks_color(sensor):
-        try:
-            name = str(sensor.get_info(rs.camera_info.name)).lower()
-        except Exception:
-            name = ""
-        try:
-            has_wb = (sensor.supports(rs.option.white_balance)
-                      or sensor.supports(rs.option.enable_auto_white_balance))
-        except Exception:
-            has_wb = False
-        return has_wb or "rgb" in name or "color" in name
-
-    candidates = []
-    for sensor in sensors:
-        try:
-            if sensor.supports(rs.option.exposure):
-                candidates.append(sensor)
-        except Exception:
-            continue
-    # 彩色传感器优先：支持白平衡或名字含 RGB/Color；否则退回第一个可调曝光传感器
-    candidates.sort(key=lambda s: 0 if _looks_color(s) else 1)
-
-    for sensor in candidates:
-        try:
-            try:
-                sensor_name = sensor.get_info(rs.camera_info.name)
-            except Exception:
-                sensor_name = "?"
-            if CAMERA_EXPOSURE_MODE == "auto":
-                sensor.set_option(rs.option.enable_auto_exposure, 1)
-                exposure_text = "自动"
-            else:
-                sensor.set_option(rs.option.enable_auto_exposure, 0)
-                sensor.set_option(rs.option.exposure, CAMERA_EXPOSURE_US)
-                exposure_text = "手动 %.0fus" % CAMERA_EXPOSURE_US
-                if CAMERA_EXPOSURE_MODE == "adaptive":
-                    exposure_text += "(动态)"
-            try:
-                sensor.set_option(rs.option.enable_auto_white_balance, 1 if CAMERA_AUTO_WB else 0)
-            except Exception:
-                pass
-            try:
-                sensor.set_option(rs.option.gain, CAMERA_GAIN)
-            except Exception:
-                pass
-            print(
-                f"[相机] 传感器={sensor_name} 曝光: {exposure_text}, 白平衡: {'自动' if CAMERA_AUTO_WB else '手动'}, gain={CAMERA_GAIN:.0f}"
-                + (" target=%.0f±%.0f" % (CAMERA_ADAPT_TARGET, CAMERA_ADAPT_DEADBAND)
-                   if CAMERA_EXPOSURE_MODE == "adaptive" else "")
-            )
-            return sensor
-        except Exception as exc:
-            print(f"[相机][警告] 设置彩色传感器参数失败: {exc}")
-    return None
 
 
 # ============================================================
@@ -133,8 +57,10 @@ class RealSenseCamera:
         self._connected = False
         self._depth_scale = None  # RealSense depth_units (m/raw)
         self._color_sensor = None
-        self._exposure_us = float(CAMERA_EXPOSURE_US)
+        self._color_sensor_name = None
+        self._exposure_us = float(os.getenv("CAMERA_EXPOSURE_US", "3000"))
         self._last_adapt_at = 0.0
+        self._exposure_mode = "auto"
         # 相机内参（像素单位）
         self.fx = self.DEFAULT_FX
         self.fy = self.DEFAULT_FY
@@ -161,13 +87,102 @@ class RealSenseCamera:
             self.use_sdk = True
             self._connected = True
 
-            # 彩色相机曝光/白平衡（auto/adaptive/manual）
-            self._color_sensor = apply_color_sensor_options(self._pipeline.get_active_profile())
+            # Apply explicitly requested color-sensor settings before warming up.
             try:
-                if self._color_sensor is not None and CAMERA_EXPOSURE_MODE != "auto":
-                    self._exposure_us = float(self._color_sensor.get_option(rs.option.exposure))
-            except Exception:
-                pass
+                sensors = self._pipeline.get_active_profile().get_device().query_sensors()
+
+                def is_color_sensor(item):
+                    try:
+                        return any(
+                            profile.stream_type() == rs.stream.color
+                            for profile in item.get_stream_profiles()
+                        )
+                    except Exception:
+                        return False
+
+                sensor = next(
+                    (item for item in sensors
+                     if is_color_sensor(item)
+                     and item.supports(rs.option.enable_auto_exposure)),
+                    None,
+                )
+                if sensor is None:
+                    sensor = next(
+                        (item for item in sensors
+                         if item.supports(rs.camera_info.name)
+                         and any(token in item.get_info(rs.camera_info.name).lower()
+                                 for token in ("rgb", "color", "colour"))
+                         and item.supports(rs.option.enable_auto_exposure)),
+                        None,
+                    )
+                if sensor is None:
+                    raise RuntimeError("无法依据彩色流配置或传感器名称确认彩色传感器")
+                self._color_sensor = sensor
+                try:
+                    self._color_sensor_name = sensor.get_info(rs.camera_info.name)
+                except Exception:
+                    self._color_sensor_name = "unknown"
+
+                def set_option(option, value, label):
+                    if not sensor.supports(option):
+                        print(f"[相机][警告] 彩色传感器不支持 {label}")
+                        return False
+                    option_range = sensor.get_option_range(option)
+                    bounded = min(max(float(value), option_range.min), option_range.max)
+                    if bounded != float(value):
+                        print(f"[相机][警告] {label}={value} 超出范围，使用 {bounded:g}")
+                    sensor.set_option(option, bounded)
+                    return True
+
+                auto_exposure_raw = os.getenv("CAMERA_AUTO_EXPOSURE")
+                auto_exposure = (
+                    auto_exposure_raw.strip().lower() not in ("0", "false", "no", "off")
+                    if auto_exposure_raw is not None else True
+                )
+                mode_raw = os.getenv("CAMERA_EXPOSURE_MODE")
+                exposure_mode = (mode_raw.strip().lower() if mode_raw is not None
+                                 else ("auto" if auto_exposure else "manual"))
+                if exposure_mode == "adaptive":
+                    auto_exposure = False
+                self._exposure_mode = exposure_mode
+                if not set_option(rs.option.enable_auto_exposure, auto_exposure,
+                                  "自动曝光"):
+                    raise RuntimeError("彩色传感器不支持自动曝光控制")
+                if not auto_exposure:
+                    if not set_option(rs.option.exposure,
+                                      float(os.getenv("CAMERA_EXPOSURE_US", str(self._exposure_us))),
+                                      "曝光(us)"):
+                        raise RuntimeError("彩色传感器不支持手动曝光")
+                    try:
+                        self._exposure_us = float(sensor.get_option(rs.option.exposure))
+                    except Exception:
+                        pass
+
+                auto_wb_raw = os.getenv("CAMERA_AUTO_WB")
+                if auto_wb_raw is not None:
+                    auto_wb = auto_wb_raw.strip().lower() not in ("0", "false", "no", "off")
+                    if not set_option(rs.option.enable_auto_white_balance, auto_wb,
+                                      "自动白平衡"):
+                        raise RuntimeError("彩色传感器不支持自动白平衡控制")
+                if os.getenv("CAMERA_GAIN") is not None:
+                    if not set_option(rs.option.gain, float(os.environ["CAMERA_GAIN"]), "增益"):
+                        raise RuntimeError("彩色传感器不支持增益控制")
+
+                print("[相机] 彩色传感器=%s 参数: mode=%s auto_exposure=%s exposure_us=%s auto_wb=%s gain=%s" % (
+                    self._color_sensor_name,
+                    exposure_mode,
+                    auto_exposure,
+                    os.getenv("CAMERA_EXPOSURE_US", "%.0f" % self._exposure_us),
+                    os.getenv("CAMERA_AUTO_WB", "default"),
+                    os.getenv("CAMERA_GAIN", "default"),
+                ))
+                if exposure_mode == "adaptive":
+                    print("[相机] 软件动态曝光已启用: target=%.0f±%.0f 间隔=%.0fs 曝光范围=%.0f..%.0fus" % (
+                        CAMERA_ADAPT_TARGET, CAMERA_ADAPT_DEADBAND,
+                        CAMERA_ADAPT_INTERVAL_S, CAMERA_EXPOSURE_MIN, CAMERA_EXPOSURE_MAX),
+                        flush=True)
+            except Exception as e:
+                print(f"[相机][警告] 未能完整应用彩色传感器参数: {e}")
             for _ in range(30):
                 frames = self._pipeline.wait_for_frames()
                 self._align.process(frames)
@@ -259,6 +274,87 @@ class RealSenseCamera:
             print(f"[相机] 读取帧失败: {e}")
             return None, None
 
+    def get_depth_at(self, depth_img, cx, cy, box=None, radius=15):
+        """获取指定像素附近的中位数深度值（米），无效时返回 None。"""
+        if depth_img is None:
+            return None
+        cx = int(round(cx))
+        cy = int(round(cy))
+        h, w = depth_img.shape[:2]
+        y_start = max(cy - radius, 0)
+        y_end = min(cy + radius, h)
+        x_start = max(cx - radius, 0)
+        x_end = min(cx + radius, w)
+        roi = depth_img[y_start:y_end, x_start:x_end]
+        valid = roi[roi > 0]
+        if len(valid) == 0:
+            return None
+        # 用实际 depth_scale 转换（fallback: /1000 即 1mm/unit）
+        scale = self._depth_scale or 0.001
+        depth_m = float(np.median(valid)) * scale
+        # D405 有效范围 ~0.05-3m，超范围视为无效
+        if depth_m < 0.05 or depth_m > 3.0:
+            return None
+        return depth_m
+
+    def pixel_to_camera_3d(self, u: float, v: float, depth_m: float) -> Tuple[float, float, float]:
+        """像素坐标 + 深度 → 相机坐标系 3D (X右 Y下 Z前, 单位米)"""
+        x = (u - self.cx) * depth_m / self.fx
+        y = (v - self.cy) * depth_m / self.fy
+        z = depth_m
+        return (x, y, z)
+
+    def sensor_settings(self) -> Dict[str, Optional[float]]:
+        """Return requested and read-back color-sensor settings for experiment logs."""
+        result = {
+            "backend": "realsense" if self.use_sdk else "opencv",
+            "sensor_name": self._color_sensor_name,
+            "auto_exposure": None,
+            "exposure_us": None,
+            "auto_white_balance": None,
+            "gain": None,
+        }
+        if not self.use_sdk or self._color_sensor is None:
+            return result
+        try:
+            import pyrealsense2 as rs
+            sensor = self._color_sensor
+            options = {
+                "auto_exposure": rs.option.enable_auto_exposure,
+                "exposure_us": rs.option.exposure,
+                "auto_white_balance": rs.option.enable_auto_white_balance,
+                "gain": rs.option.gain,
+            }
+            for key, option in options.items():
+                if sensor.supports(option):
+                    result[key] = float(sensor.get_option(option))
+        except Exception as exc:
+            result["readback_error"] = str(exc)
+        return result
+
+    def set_exposure_us(self, exposure_us: float) -> float:
+        """Set manual color-camera exposure and return the sensor read-back value."""
+        if not self.use_sdk or self._color_sensor is None:
+            raise RuntimeError("手动曝光调节要求已识别的RealSense彩色传感器")
+        import pyrealsense2 as rs
+        sensor = self._color_sensor
+        if not sensor.supports(rs.option.enable_auto_exposure) or not sensor.supports(rs.option.exposure):
+            raise RuntimeError("彩色传感器不支持手动曝光")
+        sensor.set_option(rs.option.enable_auto_exposure, 0.0)
+        option_range = sensor.get_option_range(rs.option.exposure)
+        bounded = min(max(float(exposure_us), option_range.min), option_range.max)
+        if bounded != float(exposure_us):
+            print("[相机][警告] 曝光请求值 %.1f 超出范围 [%.1f, %.1f]，使用 %.1f" % (
+                exposure_us, option_range.min, option_range.max, bounded), flush=True)
+        sensor.set_option(rs.option.exposure, bounded)
+        actual_auto = float(sensor.get_option(rs.option.enable_auto_exposure))
+        actual_exposure = float(sensor.get_option(rs.option.exposure))
+        if actual_auto != 0.0:
+            raise RuntimeError("关闭自动曝光失败，传感器回读值为 %s" % actual_auto)
+        self._exposure_us = actual_exposure
+        self._last_adapt_at = time.monotonic()
+        return actual_exposure
+
     def _brightness_stats(self, color_img):
         v = cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)[:, :, 2]
         return float(v.mean()), float((v >= 245).mean())
@@ -295,7 +391,7 @@ class RealSenseCamera:
 
     def _maybe_adapt_exposure(self, color_img):
         """adaptive 模式：最多每 CAMERA_ADAPT_INTERVAL_S 秒调整一次曝光。"""
-        if CAMERA_EXPOSURE_MODE != "adaptive" or self._color_sensor is None or color_img is None:
+        if self._exposure_mode != "adaptive" or self._color_sensor is None or color_img is None:
             return
         now = time.monotonic()
         if now - self._last_adapt_at < CAMERA_ADAPT_INTERVAL_S:
@@ -310,7 +406,7 @@ class RealSenseCamera:
 
     def tune_exposure_before_capture(self, iters=None):
         """识别/拍照前快速收敛曝光，允许更大的单次调整幅度（adaptive 模式）。"""
-        if CAMERA_EXPOSURE_MODE != "adaptive" or self._color_sensor is None:
+        if self._exposure_mode != "adaptive" or self._color_sensor is None:
             return
         if iters is None:
             iters = CAMERA_ADAPT_PRECAPTURE_ITERS
@@ -332,36 +428,6 @@ class RealSenseCamera:
         except Exception as exc:
             print(f"[相机][自适应][警告] 拍照前调整失败: {exc}", flush=True)
 
-    def get_depth_at(self, depth_img, cx, cy, box=None, radius=15):
-        """获取指定像素附近的中位数深度值（米），无效时返回 None。"""
-        if depth_img is None:
-            return None
-        cx = int(round(cx))
-        cy = int(round(cy))
-        h, w = depth_img.shape[:2]
-        y_start = max(cy - radius, 0)
-        y_end = min(cy + radius, h)
-        x_start = max(cx - radius, 0)
-        x_end = min(cx + radius, w)
-        roi = depth_img[y_start:y_end, x_start:x_end]
-        valid = roi[roi > 0]
-        if len(valid) == 0:
-            return None
-        # 用实际 depth_scale 转换（fallback: /1000 即 1mm/unit）
-        scale = self._depth_scale or 0.001
-        depth_m = float(np.median(valid)) * scale
-        # D405 有效范围 ~0.05-3m，超范围视为无效
-        if depth_m < 0.05 or depth_m > 3.0:
-            return None
-        return depth_m
-
-    def pixel_to_camera_3d(self, u: float, v: float, depth_m: float) -> Tuple[float, float, float]:
-        """像素坐标 + 深度 → 相机坐标系 3D (X右 Y下 Z前, 单位米)"""
-        x = (u - self.cx) * depth_m / self.fx
-        y = (v - self.cy) * depth_m / self.fy
-        z = depth_m
-        return (x, y, z)
-
     def release(self):
         self._connected = False
         if self._pipeline:
@@ -371,6 +437,8 @@ class RealSenseCamera:
                 pass
             self._pipeline = None
             self._align = None
+        self._color_sensor = None
+        self._color_sensor_name = None
         if self.cap_color:
             self.cap_color.release()
 
@@ -680,175 +748,6 @@ def _assess_lighting(color_img):
     return score, grade, color_bgr, mean_v, std_v, extra
 
 
-def _fast_light_stats(color_img):
-    """快速计算 mean_v / std_v（中心区），比 _assess_lighting 便宜很多。
-
-    仅做 HSV 转换 + 中心区标准差，每帧调用开销 <1ms。
-    返回 (mean_v, std_v)。输入无效时返回 (255.0, 0.0)，保证不会触发增强。
-    """
-    if color_img is None or color_img.size == 0:
-        return 255.0, 0.0
-    try:
-        hsv = cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)
-        v = hsv[:, :, 2]
-        h, w = v.shape
-        v_center = v[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
-        if v_center.size == 0:
-            return float(np.mean(v)), 0.0
-        return float(np.mean(v)), float(np.std(v_center))
-    except Exception:
-        return 255.0, 0.0
-
-
-def _enhance_low_light(color_img,
-                       mean_v: float,
-                       std_v: float,
-                       clahe_clip: float = 2.5,
-                       clahe_tile: int = 8,
-                       gamma: float = 1.0,
-                       awb: bool = True):
-    """弱光环境下的图像增强。
-
-    用于在 YOLO 推理前抬亮暗部细节，提高弱光场景下的召回率。
-    该函数返回的图像仅用于检测，原始 color_img 不被修改。
-
-    Args:
-        color_img: BGR 图像 (numpy.uint8)
-        mean_v: 输入图的 HSV-V 均值（来自 _assess_lighting）
-        std_v:   输入图中心区 HSV-V 标准差
-        clahe_clip: CLAHE 限制对比度，0 表示不启用
-        clahe_tile: CLAHE 网格大小（按短边比例缩放）
-        gamma: Gamma 矫正值，1.0 表示不启用；<1.0 提亮，>1.0 压暗
-        awb:    是否做简易灰度世界白平衡（去色偏）
-
-    Returns:
-        增强后的 BGR 图像（numpy.uint8）；输入若为 None/空则原样返回。
-    """
-    if color_img is None or color_img.size == 0:
-        return color_img
-
-    out = color_img
-
-    # 1. 简易灰度世界白平衡（去偏色）
-    if awb:
-        try:
-            avg_b = float(np.mean(out[:, :, 0]))
-            avg_g = float(np.mean(out[:, :, 1]))
-            avg_r = float(np.mean(out[:, :, 2]))
-            avg_gray = (avg_b + avg_g + avg_r) / 3.0
-            if avg_gray > 1.0:
-                scale_b = avg_gray / max(avg_b, 1.0)
-                scale_g = avg_gray / max(avg_g, 1.0)
-                scale_r = avg_gray / max(avg_r, 1.0)
-                # 限制缩放幅度，避免极端色温时把图染花
-                scale_b = float(np.clip(scale_b, 0.7, 1.4))
-                scale_g = float(np.clip(scale_g, 0.7, 1.4))
-                scale_r = float(np.clip(scale_r, 0.7, 1.4))
-                balanced = out.astype(np.float32)
-                balanced[:, :, 0] = np.clip(balanced[:, :, 0] * scale_b, 0, 255)
-                balanced[:, :, 1] = np.clip(balanced[:, :, 1] * scale_g, 0, 255)
-                balanced[:, :, 2] = np.clip(balanced[:, :, 2] * scale_r, 0, 255)
-                out = balanced.astype(np.uint8)
-        except Exception:
-            pass
-
-    # 2. CLAHE：在 LAB 空间仅作用于 L 通道，避免色相漂移
-    if clahe_clip and clahe_clip > 0:
-        try:
-            lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
-            l, a, b = cv2.split(lab)
-            tile = max(2, int(clahe_tile))
-            clahe = cv2.createCLAHE(clipLimit=float(clahe_clip), tileGridSize=(tile, tile))
-            l = clahe.apply(l)
-            out = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
-        except Exception:
-            pass
-
-    # 3. Gamma 矫正：抬亮暗部 (<1) 或压暗过曝 (>1)
-    # 约定：gamma < 1 提亮，gamma > 1 压暗。即 output = input^gamma
-    if gamma and abs(gamma - 1.0) > 1e-3:
-        try:
-            g = float(max(gamma, 0.01))
-            table = np.clip(((np.arange(256) / 255.0) ** g) * 255.0, 0, 255).astype(np.uint8)
-            out = cv2.LUT(out, table)
-        except Exception:
-            pass
-
-    return out
-
-
-# ---- 中文文本绘制（对比图/诊断图专用）-------------------------------
-# cv2.putText 基于 Hershey 字体，无法渲染中文；这里优先用 PIL + 系统 CJK 字体，
-# 找不到字体时回退到 cv2.putText（仅 ASCII），保证任何环境都能出图。
-_CJK_FONT_PATHS = (
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Bold.otf",
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-)
-_cjk_font_cache: Dict[int, object] = {}
-
-
-def _get_cjk_font(size: int):
-    """按字号获取可渲染中文的 PIL 字体；不可用时返回 None（结果缓存）。"""
-    if size in _cjk_font_cache:
-        return _cjk_font_cache[size]
-    font = None
-    try:
-        from PIL import ImageFont
-        for path in _CJK_FONT_PATHS:
-            if os.path.exists(path):
-                try:
-                    font = ImageFont.truetype(path, size)
-                    break
-                except Exception:
-                    continue
-    except Exception:
-        font = None
-    _cjk_font_cache[size] = font
-    return font
-
-
-def _draw_texts(img, items):
-    """批量在 BGR 图像上绘制文本，支持中文。
-
-    items: [(text, (x, y), size, (b, g, r)), ...]，(x, y) 为文本左上角。
-    优先 PIL（中文清晰）；无 CJK 字体时回退 cv2.putText（中文会被替换为 ?）。
-    返回绘制后的图像。
-    """
-    if not items:
-        return img
-
-    has_font = _get_cjk_font(16) is not None
-    if has_font:
-        try:
-            from PIL import Image, ImageDraw
-            pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-            draw = ImageDraw.Draw(pil)
-            ok = True
-            for text, (x, y), size, (b, g, r) in items:
-                font = _get_cjk_font(size)
-                if font is None:
-                    ok = False
-                    break
-                draw.text((int(x), int(y)), str(text), font=font, fill=(int(r), int(g), int(b)))
-            if ok:
-                return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-        except Exception:
-            pass
-
-    # 回退：cv2.putText（仅 ASCII 安全）
-    for text, (x, y), size, (b, g, r) in items:
-        safe = str(text).encode("ascii", "replace").decode("ascii")
-        scale = max(0.3, size / 30.0)
-        cv2.putText(img, safe, (int(x), int(y) + size), cv2.FONT_HERSHEY_SIMPLEX,
-                    scale, (int(b), int(g), int(r)), 1, cv2.LINE_AA)
-    return img
-
-
 def draw_detection(frame, result, is_selected=False):
     """绘制单个检测结果"""
     x1, y1, x2, y2 = result.bbox
@@ -899,11 +798,9 @@ def draw_detection(frame, result, is_selected=False):
     return frame
 
 
-def draw_info_panel(frame, detections, fps, camera_mode, light_info=None, enhance_info=None):
+def draw_info_panel(frame, detections, fps, camera_mode, light_info=None):
     """绘制信息面板
     light_info: (score, grade, color_bgr, mean_v, std_v, extra_dict) or None
-    enhance_info: dict or None, e.g. {"mode": "auto", "applied": True, "reason": "dark",
-                                       "enhanced_frames": 12, "total_frames": 30}
     """
     panel_w = 300
     h, w = frame.shape[:2]
@@ -931,31 +828,6 @@ def draw_info_panel(frame, detections, fps, camera_mode, light_info=None, enhanc
         y += 2
     else:
         y = 130
-
-    # 弱光增强状态
-    if enhance_info:
-        mode = enhance_info.get("mode", "off")
-        applied = enhance_info.get("applied", False)
-        reason = enhance_info.get("reason", "off")
-        enhanced_n = enhance_info.get("enhanced_frames", 0)
-        if mode == "off":
-            tag = "关闭"
-            tag_color = (150, 150, 150)
-        elif applied:
-            reason_cn = {"dark": "弱光", "low_contrast": "低对比度", "force": "强制"}.get(reason, reason)
-            tag = f"ON({reason_cn})"
-            tag_color = (0, 255, 120)
-        else:
-            tag = "ON(无需)"
-            tag_color = (180, 180, 180)
-        cv2.putText(panel, f"补光增强: {tag}", (10, y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, tag_color, 1)
-        y += 20
-        if mode != "off":
-            cv2.putText(panel, f"  本会话增强:{enhanced_n}帧", (10, y),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 180, 180), 1)
-            y += 20
-        y += 2
 
     for i, det in enumerate(detections[:5]):  # 最多显示5个
         sp = det.shelf_pos
@@ -1005,28 +877,14 @@ class RetailProductLocatorSystem:
                  use_ocr: bool = False,
                  ocr_interval: int = 90,
                  aux_model_path: Optional[str] = None,
-                 aux_class_min_id: int = 0,
-                 enhance_mode: str = os.getenv("ENHANCE_MODE", "force"),
-                 light_threshold: float = float(os.getenv("ENHANCE_LIGHT_THRESHOLD", "90")),
-                 clahe_clip: float = float(os.getenv("ENHANCE_CLAHE_CLIP", "2.0")),
-                 clahe_tile: int = int(os.getenv("ENHANCE_CLAHE_TILE", "8")),
-                 enhance_gamma: float = float(os.getenv("ENHANCE_GAMMA", "1.0")),
-                 enhance_awb: bool = os.getenv("ENHANCE_AWB", "0").strip().lower() in ("1", "true", "yes", "on"),
-                 enhance_compare_enable: Optional[bool] = None,
-                 enhance_compare_path: Optional[str] = None,
-                 enhance_compare_interval: Optional[int] = None,
-                 enhance_compare_dir: Optional[str] = None):
-
+                 aux_class_min_id: int = 0):
+        
         print(f"[模型] 加载 YOLO 模型: {model_path}")
         if not Path(model_path).exists():
             print(f"[模型][警告] 权重文件不存在: {model_path}")
         self.model = YOLO(model_path)
         self.aux_model = None
         self.aux_class_min_id = int(aux_class_min_id)
-        # 辅助模型兜底饮料：主模型(best1)漏掉的饮料(0-18)用辅助模型(best)补，按 IoU 去重
-        self.drink_fallback = os.getenv("SNACK_DRINK_FALLBACK_ENABLE", "1").strip().lower() not in (
-            "0", "false", "no", "off")
-        self.drink_fallback_conf = float(os.getenv("SNACK_DRINK_FALLBACK_CONF", "0.30"))
         if aux_model_path:
             aux_path = Path(aux_model_path)
             main_path = Path(model_path)
@@ -1081,60 +939,6 @@ class RetailProductLocatorSystem:
         self.prev_time = time.time()
         self.fps = 0.0
         self.frame_count = 0
-
-        # 弱光增强配置（按需对 YOLO 输入做 CLAHE + 白平衡 + Gamma）
-        #   auto:   仅当 mean_v < light_threshold 时启用
-        #   force:  每帧都启用
-        #   off:    不启用
-        self.enhance_mode = enhance_mode.lower()
-        self.light_threshold = float(light_threshold)
-        self.clahe_clip = float(clahe_clip)
-        self.clahe_tile = int(clahe_tile)
-        self.enhance_gamma = float(enhance_gamma)
-        self.enhance_awb = bool(enhance_awb)
-        # 统计：本会话内被增强的帧数和原因
-        self.enhanced_frames = 0
-        self.enhanced_by_reason = {"dark": 0, "low_contrast": 0, "force": 0}
-        self._last_enhance_applied = False
-        self._last_enhance_reason = "off"
-        if self.enhance_mode not in ("auto", "force", "off"):
-            print(f"[增强] 未知 enhance_mode={enhance_mode}, 回退到 auto")
-            self.enhance_mode = "auto"
-        print(f"[增强] 模式={self.enhance_mode} 触发阈值 mean_v<{self.light_threshold:.0f} "
-              f"clahe_clip={self.clahe_clip} tile={self.clahe_tile} "
-              f"gamma={self.enhance_gamma} awb={self.enhance_awb}")
-
-        # 弱光增强前后对比图（自动保存，便于肉眼核对补光是否有效）
-        # 环境变量：ENHANCE_COMPARE_ENABLE / ENHANCE_COMPARE_PATH /
-        #          ENHANCE_COMPARE_DIR / ENHANCE_COMPARE_INTERVAL
-        if enhance_compare_enable is None:
-            enhance_compare_enable = os.getenv("ENHANCE_COMPARE_ENABLE", "1").lower() in ("1", "true", "yes", "on")
-        if enhance_compare_path is None:
-            enhance_compare_path = os.getenv("ENHANCE_COMPARE_PATH", "/tmp/enhance_compare_latest.jpg")
-        if enhance_compare_dir is None:
-            enhance_compare_dir = os.getenv("ENHANCE_COMPARE_DIR", "").strip()
-        if enhance_compare_interval is None:
-            try:
-                enhance_compare_interval = int(os.getenv("ENHANCE_COMPARE_INTERVAL", "30"))
-            except ValueError:
-                enhance_compare_interval = 30
-        self.enhance_compare_enable = bool(enhance_compare_enable)
-        self.enhance_compare_path = enhance_compare_path
-        self.enhance_compare_dir = enhance_compare_dir or None
-        self.enhance_compare_interval = max(1, int(enhance_compare_interval))
-        # 统计
-        self.enhance_compare_saved = 0
-        self._last_compare_frame = -10**9
-        # 最近一次增强前后的图像（供外部如失败诊断复用）
-        self.last_enhance_before = None
-        self.last_enhance_after = None
-        self.last_enhance_light = {}   # {"before": (mean,std), "after": (mean,std)}
-        if self.enhance_compare_enable:
-            print(f"[增强对比图] 开启 路径={self.enhance_compare_path} "
-                  f"间隔={self.enhance_compare_interval}帧"
-                  + (f" 存档目录={self.enhance_compare_dir}" if self.enhance_compare_dir else ""))
-        else:
-            print("[增强对比图] 关闭")
 
     def _threshold_for_class(self, class_id: int) -> float:
         return self.class_conf_thresholds.get(class_id, self.conf_threshold)
@@ -1275,93 +1079,24 @@ class RetailProductLocatorSystem:
         """处理单帧"""
         results_list = []
 
-        # 弱光增强：仅对送入 YOLO 的图像副本做增强，原始 color_img 不动
-        # （深度图、绘制面板仍使用原始图，保持 RGB-D 对齐、可视化真实）
-        yolo_input = color_img
-        self._last_enhance_applied = False
-        self._last_enhance_reason = "off"
-        if self.enhance_mode != "off" and color_img is not None:
-            mean_v, std_v = _fast_light_stats(color_img)
-            need_dark = mean_v < self.light_threshold
-            need_low_contrast = std_v < 12.0 and mean_v < 130.0
-            if self.enhance_mode == "force":
-                do_enhance = True
-                reason = "force"
-            elif need_dark:
-                do_enhance = True
-                reason = "dark"
-            elif need_low_contrast:
-                do_enhance = True
-                reason = "low_contrast"
-            else:
-                do_enhance = False
-                reason = "off"
-            if do_enhance:
-                yolo_input = _enhance_low_light(
-                    color_img,
-                    mean_v=mean_v,
-                    std_v=std_v,
-                    clahe_clip=self.clahe_clip,
-                    clahe_tile=self.clahe_tile,
-                    gamma=self.enhance_gamma,
-                    awb=self.enhance_awb,
-                )
-                self._last_enhance_applied = True
-                self._last_enhance_reason = reason
-                self.enhanced_frames += 1
-                self.enhanced_by_reason[reason] = self.enhanced_by_reason.get(reason, 0) + 1
-                # 记录本帧增强前后图像 + 光照数据，供对比图/失败诊断使用
-                before_stats = (mean_v, std_v)
-                after_mean, after_std = _fast_light_stats(yolo_input)
-                self.last_enhance_before = color_img.copy()
-                self.last_enhance_after = yolo_input.copy()
-                self.last_enhance_light = {
-                    "before": before_stats,
-                    "after": (after_mean, after_std),
-                }
-
         # YOLO 预测：主模型 + 可选辅助模型（辅助模型只保留指定类别之后的类别）
-        results = self.model.predict(
-            source=yolo_input,
+        predictions = self.model.predict(
+            source=color_img,
             conf=self.raw_conf_threshold,
             verbose=False,
         )
-        result = results[0]
-        combined_boxes = [(box, result.names) for box in list(result.boxes)]
-        fallback_box_ids = set()
-        if getattr(self, "aux_model", None) is not None:
+        primary_result = predictions[0]
+        combined_boxes = [(box, primary_result.names) for box in list(primary_result.boxes)]
+        if self.aux_model is not None:
             aux_predictions = self.aux_model.predict(
-                source=yolo_input,
+                source=color_img,
                 conf=self.raw_conf_threshold,
                 verbose=False,
             )
             aux_result = aux_predictions[0]
-            aux_boxes = list(aux_result.boxes)
-            for box in aux_boxes:
+            for box in list(aux_result.boxes):
                 if int(box.cls[0]) >= self.aux_class_min_id:
                     combined_boxes.append((box, aux_result.names))
-            # 兜底：辅助模型里的饮料类别(0..min-1)，主模型没有重叠框才补进来
-            if getattr(self, "drink_fallback", False):
-                aux_drinks = [box for box in aux_boxes if int(box.cls[0]) < self.aux_class_min_id]
-                existing = [list(map(float, box.xyxy[0])) for box, _ in combined_boxes]
-                added_drinks = []
-                for box in aux_drinks:
-                    bbox = list(map(float, box.xyxy[0]))
-                    if any(self._bbox_iou(bbox, other) >= 0.5 for other in existing):
-                        continue
-                    combined_boxes.append((box, aux_result.names))
-                    fallback_box_ids.add(id(box))
-                    existing.append(bbox)
-                    added_drinks.append(box)
-                if aux_drinks:
-                    max_conf = max(float(box.conf[0]) for box in aux_drinks)
-                    print(
-                        "[模型][兜底] 辅助饮料候选=%d 新增=%d 最大conf=%.2f%s" % (
-                            len(aux_drinks), len(added_drinks), max_conf,
-                            " (阈值 %.2f)" % self.drink_fallback_conf,
-                        ),
-                        flush=True,
-                    )
         raw_boxes = combined_boxes
         self.raw_box_count = len(raw_boxes)
         self.filtered_box_count = 0
@@ -1376,8 +1111,6 @@ class RetailProductLocatorSystem:
             conf_score = float(box.conf[0])
             class_name = names[cls_id]
             conf_threshold = self._threshold_for_class(cls_id)
-            if id(box) in fallback_box_ids:
-                conf_threshold = min(conf_threshold, self.drink_fallback_conf)
 
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             self.last_candidates.append({
@@ -1467,115 +1200,7 @@ class RetailProductLocatorSystem:
                 ocr_text=ocr_text,
             ))
 
-        # 弱光增强对比图：仅在本次触发了增强、且达到最小间隔时保存
-        if (self.enhance_compare_enable and self._last_enhance_applied
-                and (self.frame_counter - self._last_compare_frame) >= self.enhance_compare_interval):
-            if self.save_enhance_compare(detections=results_list):
-                self._last_compare_frame = self.frame_counter
-
         return results_list
-
-    def save_enhance_compare(self, before=None, after=None, detections=None,
-                             reason=None, light=None, path=None, save_archive=True):
-        """生成并保存"增强前 vs 增强后"对比图。
-
-        布局：左右并排（左=增强前 BEFORE，右=增强后 AFTER），
-        顶部叠加触发原因、光照均值/对比度变化、增强参数，
-        两侧分别绘制各自图像上的 YOLO 检测框（坐标一致，便于直观看召回差异）。
-
-        Args:
-            before/after: 图像；默认使用最近一次增强记录。
-            detections: DetectionResult 列表；默认使用当前帧检测结果。
-            reason: 触发原因；默认使用最近一次。
-            light: {"before": (mean,std), "after": (mean,std)}；默认使用最近记录。
-            path: 输出路径；默认 self.enhance_compare_path。
-            save_archive: 是否同时按时间戳存档到 self.enhance_compare_dir。
-
-        Returns:
-            实际保存的主文件路径；失败返回 None。
-        """
-        if before is None:
-            before = self.last_enhance_before
-        if after is None:
-            after = self.last_enhance_after
-        if before is None or after is None:
-            return None
-        if reason is None:
-            reason = self._last_enhance_reason
-        if light is None:
-            light = self.last_enhance_light or {}
-        if detections is None:
-            detections = self.detections or []
-        if path is None:
-            path = self.enhance_compare_path
-        if not path:
-            return None
-
-        try:
-            # 统一尺寸，保证 hstack 可行
-            if after.shape[:2] != before.shape[:2]:
-                after = cv2.resize(after, (before.shape[1], before.shape[0]))
-
-            left = before.copy()
-            right = after.copy()
-
-            # 检测框体（bbox 坐标基于同一分辨率，可直接复用）
-            for det in detections:
-                x1, y1, x2, y2 = [int(v) for v in det.bbox]
-                color = (0, 255, 0) if det.confidence > 0.7 else (0, 165, 255)
-                for canvas in (left, right):
-                    cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
-
-            # 标题条 + 拼接
-            _, w = left.shape[:2]
-            bar_h = 66
-            bar = np.full((bar_h, w * 2, 3), 28, dtype=np.uint8)
-            compare = np.vstack([bar, np.hstack([left, right])])
-            cv2.line(compare, (w, 0), (w, compare.shape[0]), (255, 255, 255), 1)
-
-            # 文本统一绘制（支持中文）
-            reason_cn = {"dark": "弱光", "low_contrast": "低对比度", "force": "强制"}.get(reason, str(reason))
-            b_mean, b_std = light.get("before", (0.0, 0.0))
-            a_mean, a_std = light.get("after", (0.0, 0.0))
-            text_items = [
-                ("增强前 BEFORE (原始)", (10, 3), 19, (0, 165, 255)),
-                (f"mean_v={b_mean:.0f}  std_v={b_std:.0f}", (10, 26), 15, (205, 205, 205)),
-                ("增强后 AFTER", (w + 10, 3), 19, (0, 255, 120)),
-                (f"mean_v={a_mean:.0f}  std_v={a_std:.0f}", (w + 10, 26), 15, (205, 205, 205)),
-                (f"触发={reason_cn}  CLAHE(clip={self.clahe_clip},tile={self.clahe_tile})  "
-                 f"gamma={self.enhance_gamma}  awb={self.enhance_awb}  "
-                 f"检测数={len(detections)}(框为增强后结果)",
-                 (10, 47), 14, (230, 230, 230)),
-            ]
-            for det in detections:
-                x1, y1, x2, y2 = [int(v) for v in det.bbox]
-                color = (0, 255, 0) if det.confidence > 0.7 else (0, 165, 255)
-                label = f"{det.class_name} {det.confidence:.2f}"
-                ty = y1 - 21 if y1 >= 21 else y2 + 3
-                text_items.append((label, (x1, ty + bar_h), 15, color))
-                text_items.append((label, (x1 + w, ty + bar_h), 15, color))
-
-            compare = _draw_texts(compare, text_items)
-
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            ok = cv2.imwrite(path, compare)
-
-            if save_archive and self.enhance_compare_dir and ok:
-                try:
-                    os.makedirs(self.enhance_compare_dir, exist_ok=True)
-                    stamp = time.strftime("%Y%m%d_%H%M%S")
-                    ms = int((time.time() % 1) * 1000)
-                    archive = os.path.join(self.enhance_compare_dir, f"enhance_compare_{stamp}_{ms:03d}.jpg")
-                    cv2.imwrite(archive, compare)
-                except Exception as exc:
-                    print(f"[增强对比图][警告] 存档失败: {exc}")
-
-            if ok:
-                self.enhance_compare_saved += 1
-                return path
-        except Exception as exc:
-            print(f"[增强对比图][警告] 保存失败: {exc}")
-        return None
 
     def run(self):
         """主循环"""
@@ -1591,7 +1216,7 @@ class RetailProductLocatorSystem:
 
         print("\n" + "=" * 50)
         print("  零售商品识别与货架定位系统")
-        print("  按 'q' 退出  |  按 's' 截图  |  按 'c' 保存增强对比图  |  点击画面选目标")
+        print("  按 'q' 退出  |  按 's' 截图  |  点击画面选目标")
         print("=" * 50 + "\n")
 
         cv2.namedWindow("Retail Product Locator")
@@ -1623,13 +1248,6 @@ class RetailProductLocatorSystem:
                 bad = ("过暗", "偏暗", "过曝", "反光")
                 if any(g in lgrade for g in bad):
                     light_tag += " ⚠ 可能影响识别精度！"
-                # 增强状态
-                if self.enhance_mode == "off":
-                    enhance_tag = "  [增强] 关闭"
-                else:
-                    state = "已应用" if self._last_enhance_applied else "未触发"
-                    reason_cn = {"dark": "弱光", "low_contrast": "低对比度", "force": "强制"}.get(self._last_enhance_reason, self._last_enhance_reason)
-                    enhance_tag = f"  [增强] {state}({reason_cn}) 累计:{self.enhanced_frames}帧"
                 print(f"\n--- 检测到 {len(detections)} 个商品 ---")
                 print(f"  [YOLO] raw={self.raw_box_count} 显示={self.filtered_box_count} "
                       f"低于阈值={self.low_conf_box_count} "
@@ -1644,7 +1262,6 @@ class RetailProductLocatorSystem:
                 else:
                     print("  [YOLO候选Top] 无候选框；请检查模型/画面/类别训练是否匹配")
                 print(light_tag)
-                print(enhance_tag)
                 for i, det in enumerate(detections):
                     sel = ">>> 选中 <<< " if i == self.selected_index else ""
                     x1, y1, x2, y2 = det.bbox
@@ -1680,13 +1297,7 @@ class RetailProductLocatorSystem:
             # 面板（含光照评分）
             cam_mode = "RealSense(深度)" if self.camera.has_depth else "OpenCV(无深度)"
             light_info = _assess_lighting(color_img)
-            enhance_info = {
-                "mode": self.enhance_mode,
-                "applied": self._last_enhance_applied,
-                "reason": self._last_enhance_reason,
-                "enhanced_frames": self.enhanced_frames,
-            }
-            display = draw_info_panel(display, detections, self.fps, cam_mode, light_info, enhance_info)
+            display = draw_info_panel(display, detections, self.fps, cam_mode, light_info)
 
             # 深度可视化
             if depth_img is not None:
@@ -1746,19 +1357,10 @@ class RetailProductLocatorSystem:
 
                 print(f"[保存] 截图: {save_img}")
                 print(f"[保存] 结果: {save_json}")
-            elif key == ord('c'):
-                # 手动保存增强前后对比图（即使本帧未触发增强，也保存最近一次记录）
-                out = self.save_enhance_compare()
-                if out:
-                    print(f"[增强对比图] 已保存: {out} (左=增强前, 右=增强后)")
-                else:
-                    print("[增强对比图] 暂无可对比的增强帧（未触发过增强）")
 
         # 退出时清理
         self.camera.release()
         cv2.destroyAllWindows()
-        if self.enhance_compare_enable:
-            print(f"[增强对比图] 本次会话共保存 {self.enhance_compare_saved} 张 -> {self.enhance_compare_path}")
         print("\n[系统] 已退出")
 
 
@@ -1779,32 +1381,9 @@ if __name__ == "__main__":
     parser.add_argument("--no-ocr", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--ocr-interval", type=int, default=30, help="OCR 扫描间隔帧数")
     parser.add_argument("--model", default="", help="模型路径（默认优先使用 best.engine）")
-
-    # === 弱光增强：CLAHE + 白平衡 + Gamma，用于弱光环境下提升 YOLO 召回 ===
-    enh = parser.add_argument_group("弱光增强 (low-light enhancement)")
-    enh.add_argument("--enhance-mode", choices=["auto", "force", "off"], default="auto",
-                     help="增强模式: auto=按光照自动触发, force=每帧都增强, off=关闭 (默认 auto)")
-    enh.add_argument("--no-enhance", action="store_const", const="off", dest="enhance_mode",
-                     help="关闭弱光增强（与 --enhance-mode off 等价）")
-    enh.add_argument("--light-threshold", type=float, default=90.0,
-                     help="auto 模式下触发增强的 HSV-V 均值上限，0-255 (默认 90)")
-    enh.add_argument("--clahe-clip", type=float, default=2.5,
-                     help="CLAHE 限制对比度 (默认 2.5)；设为 0 可关闭 CLAHE")
-    enh.add_argument("--clahe-tile", type=int, default=8,
-                     help="CLAHE 网格大小 (默认 8)")
-    enh.add_argument("--gamma", type=float, default=1.0,
-                     help="Gamma 矫正，<1 提亮 >1 压暗，1.0 不启用 (默认 1.0)")
-    enh.add_argument("--no-awb", action="store_true",
-                     help="关闭灰度世界自动白平衡")
-    enh.add_argument("--no-enhance-compare", action="store_true",
-                     help="关闭增强前后对比图自动保存")
-    enh.add_argument("--enhance-compare-path", default=None,
-                     help="增强对比图输出路径（默认 /tmp/enhance_compare_latest.jpg）")
-    enh.add_argument("--enhance-compare-dir", default=None,
-                     help="增强对比图历史存档目录（可选，按时间戳命名）")
-    enh.add_argument("--enhance-compare-interval", type=int, default=None,
-                     help="增强对比图最小保存间隔帧数（默认 30）")
-
+    parser.add_argument("--aux-model", default="", help="辅助模型路径（例如零食 best.engine）")
+    parser.add_argument("--aux-min-class", type=int, default=19,
+                        help="辅助模型只保留 class_id >= 该值")
     args = parser.parse_args()
     base_dir = os.path.dirname(os.path.abspath(__file__))
     default_model_path = os.path.join(base_dir, "best.engine")
@@ -1818,15 +1397,7 @@ if __name__ == "__main__":
             raw_conf_threshold=args.raw_conf,
             use_ocr=args.ocr and not args.no_ocr,
             ocr_interval=args.ocr_interval,
-            enhance_mode=args.enhance_mode,
-            light_threshold=args.light_threshold,
-            clahe_clip=args.clahe_clip,
-            clahe_tile=args.clahe_tile,
-            enhance_gamma=args.gamma,
-            enhance_awb=not args.no_awb,
-            enhance_compare_enable=(False if args.no_enhance_compare else None),
-            enhance_compare_path=args.enhance_compare_path,
-            enhance_compare_dir=args.enhance_compare_dir,
-            enhance_compare_interval=args.enhance_compare_interval,
+            aux_model_path=args.aux_model or None,
+            aux_class_min_id=args.aux_min_class,
         )
     system.run()
