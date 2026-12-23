@@ -31,6 +31,9 @@ except Exception:  # 舵机模块缺失时不影响主流程
 
 from dobot_arm import DobotArm, _clamp_cp
 from grasp_planner import (
+    CHIP_SIDE_GRASP_LOW_TARGET_HEIGHT_M,
+    CHIP_SIDE_GRASP_MAX_HEIGHT_M,
+    CHIP_SIDE_GRASP_MIN_HEIGHT_M,
     EDGE_MIDPOINT_GRASP_ENABLE,
     FORCE_SIDE_GRASP,
     NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M,
@@ -107,39 +110,146 @@ def _shrink_box_bounds(boxes, shrink_m):
 HAND_LENGTH = HAND_LENGTH_Z_M      # 法兰 → 指尖 (米)
 HAND_PALM_LENGTH_M = HAND_PALM_LENGTH_Z_M  # 法兰 → 掌心前端 (米)
 HAND_FINGER_THICKNESS_M = float(os.getenv("HAND_FINGER_THICKNESS_M", "0.03"))  # 手指厚度 (米)
-HAND_WEIGHT = float(os.getenv("HAND_WEIGHT_KG", "0.6"))
+HAND_WEIGHT = float(os.getenv("HAND_WEIGHT_KG", "1"))
 HAND_W_Y = HAND_PALM_WIDTH_Y_M     # 手 Y 方向宽度 (米)
 HAND_W_X = HAND_BODY_DEPTH_X_M     # 手 X 方向宽度 (米)
 
 # 抓取参数 (基座系, 米): -X=前 +Y=右 +Z=上
 # 侧面抓: 盒宽 <= 8cm, grip_mode 为 left_side/right_side
-SIDE_GRASP_OFFSET_M = (-0.09, 0.0045, 0.008)
+SIDE_GRASP_OFFSET_M = (-0.130, -0.0705, 0.008)  # 饮料在 3cm 基础上再往右 2cm
 # 非饮料先复制侧抓偏移，后续可在这里单独改
-NON_DRINK_SIDE_GRASP_OFFSET_M = SIDE_GRASP_OFFSET_M
-# 非饮料（薯片等）柔性抓取参数：默认用现场测好的较柔一组
-NON_DRINK_AERO_FLEX_ENV = {
+NON_DRINK_SIDE_GRASP_OFFSET_M = (-0.130, -0.092, 0.005)  # 盒装往下 0.3cm
+def _name_set(env_name, default):
+    return {part.strip() for part in os.getenv(env_name, default).split(",") if part.strip()}
+
+
+# 非饮料按商品名分组, 不同组用不同的柔性抓取参数
+CHIP_GRASP_NAMES = _name_set(
+    "NON_DRINK_CHIP_NAMES",
+    "浪味仙,趣多多饼干（咖啡味）,趣多多饼干(咖啡味),乐事薯片（番茄味）,乐事薯片(番茄味),亲亲虾条,"
+    "乐事薯片（岩烧海苔味）,乐事薯片(岩烧海苔味),乐事薯片 岩烧海苔味",
+)
+PUFF_GRASP_NAMES = _name_set(
+    "NON_DRINK_PUFF_NAMES",
+    "乐事薯片桶装（番茄味）,乐事薯片桶装(番茄味),丹芙巧克力脆,"
+    "奥利奥可可脆（爆汁草莓味）,奥利奥可可脆(爆汁草莓味),"
+    "奥利奥可可酥（熔岩巧克力味）,奥利奥可可酥(熔岩巧克力味),"
+    "奥利奥可可酥（爆汁草莓味）,奥利奥可可酥(爆汁草莓味),"
+    "奥利奥薄脆（原味）,奥利奥薄脆(原味),"
+    "奥利奥薄脆（酸甜草莓味）,奥利奥薄脆(酸甜草莓味),"
+    "好丽友派（巧克力味）,好丽友派(巧克力味),百醇（红酒巧克力味）,百醇(红酒巧克力味),"
+    "旺旺雪饼,名创优品Bululu经典盲盒,旺旺仙贝",
+)
+NECK_GRASP_NAMES = _name_set(
+    "NON_DRINK_NECK_NAMES",
+    "啃啃烤鸭脖（黑鸭味）,啃啃烤鸭脖(黑鸭味)",
+)
+MINISO_GRASP_NAMES = _name_set(
+    "NON_DRINK_MINISO_NAMES",
+    "名创优品Bululu经典盲盒",
+)
+BAICHUN_GRASP_NAMES = _name_set(
+    "NON_DRINK_BAICHUN_NAMES",
+    "百醇（红酒巧克力味）,百醇(红酒巧克力味)",
+)
+BUCKET_GRASP_NAMES = _name_set(
+    "NON_DRINK_BUCKET_NAMES",
+    "乐事薯片桶装（番茄味）,乐事薯片桶装(番茄味)",
+)
+OREO_GRASP_NAMES = _name_set(
+    "NON_DRINK_OREO_NAMES",
+    "奥利奥可可脆（爆汁草莓味）,奥利奥可可脆(爆汁草莓味),"
+    "奥利奥可可酥（熔岩巧克力味）,奥利奥可可酥(熔岩巧克力味),"
+    "奥利奥可可酥（爆汁草莓味）,奥利奥可可酥(爆汁草莓味),"
+    "奥利奥薄脆（原味）,奥利奥薄脆(原味),"
+    "奥利奥薄脆（酸甜草莓味）,奥利奥薄脆(酸甜草莓味)",
+)
+
+# 鸭脖 / 盲盒 / 百醇单独调; 先复制饮料的 xyz 偏移
+NECK_GRASP_OFFSET_M = (-0.130, -0.087, 0.008)  # 非盒装往右 0.5cm
+# 薯片类: 在饮料偏移基础上往右 0.5cm
+CHIP_GRASP_OFFSET_M = (-0.130, -0.076, 0.008)
+# 盲盒单独调: 现在往右 2cm
+MINISO_GRASP_OFFSET_M = (-0.132, -0.082, 0.008)  # 非盒装往右 0.5cm
+# 百醇: 在非饮料偏移基础上向后 0.3cm, 再往前 0.2cm (净 +0.1cm)
+BAICHUN_GRASP_OFFSET_M = (-0.1055, -0.087, 0.008)  # 百醇再往后 0.5cm
+# 桶装薯片: 在非饮料偏移基础上往前 1cm, 抓后多抬 0.5cm
+BUCKET_GRASP_OFFSET_M = (-0.143, -0.072, 0.008)  # 非盒装往右 0.5cm
+BUCKET_GRASP_LIFT_EXTRA_MM = float(os.getenv("BUCKET_GRASP_LIFT_EXTRA_MM", "5"))
+# 饮料抓后额外多抬 0.8cm
+DRINK_GRASP_LIFT_EXTRA_MM = float(os.getenv("DRINK_GRASP_LIFT_EXTRA_MM", "8"))
+# 奥利奥类: 在非饮料偏移基础往后 0.2cm
+OREO_GRASP_OFFSET_M = (-0.128, -0.087, 0.013)  # 非盒装往右 0.5cm + 往上 0.5cm
+
+
+# 薯片组（原非饮料较柔参数）
+CHIP_AERO_FLEX_ENV = {
     "AERO_FLEX_STEP": os.getenv("NON_DRINK_AERO_FLEX_STEP", "2"),
     "AERO_FLEX_SETTLE": os.getenv("NON_DRINK_AERO_FLEX_SETTLE", "0.05"),
     "AERO_FLEX_MIN_CMD": os.getenv("NON_DRINK_AERO_FLEX_MIN_CMD", "15"),
     "AERO_FLEX_CONSECUTIVE": os.getenv("NON_DRINK_AERO_FLEX_CONSECUTIVE", "2"),
-    "AERO_FLEX_PROFILE_DELTA_MA": os.getenv("NON_DRINK_AERO_FLEX_PROFILE_DELTA_MA", "100"),
+    "AERO_FLEX_PROFILE_DELTA_MA": os.getenv("NON_DRINK_AERO_FLEX_PROFILE_DELTA_MA", "120"),
     "AERO_FLEX_PROFILE_WINDOW_DEG": os.getenv("NON_DRINK_AERO_FLEX_PROFILE_WINDOW_DEG", "6"),
-    "AERO_FLEX_EXTRA_CLOSE": os.getenv("NON_DRINK_AERO_FLEX_EXTRA_CLOSE", "2"),
+    "AERO_FLEX_EXTRA_CLOSE": os.getenv("NON_DRINK_AERO_FLEX_EXTRA_CLOSE", "4"),
     "AERO_FLEX_ACTIVE_JOINTS": os.getenv("NON_DRINK_AERO_FLEX_ACTIVE_JOINTS", "1,2,3,4,5,6"),
     "AERO_FLEX_REQUIRED_FINGERS": os.getenv("NON_DRINK_AERO_FLEX_REQUIRED_FINGERS", "3,4,5,6"),
     "AERO_HOLD_TIGHTEN_ENABLE": os.getenv("NON_DRINK_AERO_HOLD_TIGHTEN_ENABLE", "0"),
 }
+# 膨化/饼干组（旺旺那组参数: delta 140, consecutive 4）
+PUFF_AERO_FLEX_ENV = {
+    "AERO_FLEX_STEP": os.getenv("PUFF_AERO_FLEX_STEP", "2"),
+    "AERO_FLEX_SETTLE": os.getenv("PUFF_AERO_FLEX_SETTLE", "0.05"),
+    "AERO_FLEX_MIN_CMD": os.getenv("PUFF_AERO_FLEX_MIN_CMD", "15"),
+    "AERO_FLEX_CONSECUTIVE": os.getenv("PUFF_AERO_FLEX_CONSECUTIVE", "4"),
+    "AERO_FLEX_PROFILE_DELTA_MA": os.getenv("PUFF_AERO_FLEX_PROFILE_DELTA_MA", "140"),
+    "AERO_FLEX_PROFILE_WINDOW_DEG": os.getenv("PUFF_AERO_FLEX_PROFILE_WINDOW_DEG", "6"),
+    "AERO_FLEX_EXTRA_CLOSE": os.getenv("PUFF_AERO_FLEX_EXTRA_CLOSE", "2"),
+    "AERO_FLEX_ACTIVE_JOINTS": os.getenv("PUFF_AERO_FLEX_ACTIVE_JOINTS", "1,2,3,4,5,6"),
+    "AERO_FLEX_REQUIRED_FINGERS": os.getenv("PUFF_AERO_FLEX_REQUIRED_FINGERS", "3,4,5,6"),
+    "AERO_HOLD_TIGHTEN_ENABLE": os.getenv("PUFF_AERO_HOLD_TIGHTEN_ENABLE", "0"),
+}
+# 鸭脖组（小物品参数）
+NECK_AERO_FLEX_ENV = {
+    "AERO_FLEX_STEP": os.getenv("NECK_AERO_FLEX_STEP", "2"),
+    "AERO_FLEX_SETTLE": os.getenv("NECK_AERO_FLEX_SETTLE", "0.05"),
+    "AERO_FLEX_MIN_CMD": os.getenv("NECK_AERO_FLEX_MIN_CMD", "20"),
+    "AERO_FLEX_CONSECUTIVE": os.getenv("NECK_AERO_FLEX_CONSECUTIVE", "2"),
+    "AERO_FLEX_PROFILE_DELTA_MA": os.getenv("NECK_AERO_FLEX_PROFILE_DELTA_MA", "150"),
+    "AERO_FLEX_PROFILE_WINDOW_DEG": os.getenv("NECK_AERO_FLEX_PROFILE_WINDOW_DEG", "6"),
+    "AERO_FLEX_EXTRA_CLOSE": os.getenv("NECK_AERO_FLEX_EXTRA_CLOSE", "2"),
+    "AERO_FLEX_ACTIVE_JOINTS": os.getenv("NECK_AERO_FLEX_ACTIVE_JOINTS", "2,3,4"),
+    "AERO_FLEX_REQUIRED_FINGERS": os.getenv("NECK_AERO_FLEX_REQUIRED_FINGERS", "3,4"),
+    "AERO_HOLD_TIGHTEN_ENABLE": os.getenv("NECK_AERO_HOLD_TIGHTEN_ENABLE", "0"),
+}
+_neck_profile = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime", "aero_small_empty.csv")
+if os.path.exists(_neck_profile):
+    NECK_AERO_FLEX_ENV["AERO_FLEX_PROFILE"] = os.getenv("NECK_AERO_FLEX_PROFILE", _neck_profile)
+
+# 向后兼容旧名字
+NON_DRINK_AERO_FLEX_ENV = CHIP_AERO_FLEX_ENV
+
+
+def grasp_group_for(det):
+    """Return 'neck' / 'puff' / 'chip' / 'drink' for the target."""
+    name = str(getattr(det, "class_name", "") or "").strip()
+    if name in NECK_GRASP_NAMES:
+        return "neck"
+    if name in PUFF_GRASP_NAMES:
+        return "puff"
+    if name in CHIP_GRASP_NAMES:
+        return "chip"
+    return "chip" if is_non_drink(det) else "drink"
 # 上面抓: 盒宽 > 8cm, grip_mode 为 top_center。先沿用侧抓值, 实测后单独固化。
-TOP_GRASP_OFFSET_M = (-0.12, 0.015, 0.035)
+TOP_GRASP_OFFSET_M = (-0.12, 0.075, 0.035)
 
 # 上面抓取前把第六轴转到手心向下的实测角度
 TOP_J6_DEG = 8.3
 
 # 抓取执行参数: 对齐位 -> 沿手指方向前进抓取 -> 后退。
 APPROACH_LIFT_M = 0.00    # 对齐位额外抬高量, 当前不抬高
-GRASP_ADVANCE_M = 0.06    # 抓取时沿手指方向前进 4cm
+GRASP_ADVANCE_M = 0.01    # 抓取时沿手指方向前进 4cm
 LOW_Z_GRASP_ADVANCE_M = 0.035  # 第4层低位空间更紧, 只探入 3.5cm
-PRE_CLOSE_LEFT_SHIFT_M = float(os.getenv("PRE_CLOSE_LEFT_SHIFT_M", "0"))
+PRE_CLOSE_LEFT_SHIFT_M = float(os.getenv("PRE_CLOSE_LEFT_SHIFT_M", "0.00"))
 GRASP_APPROACH_BACKOFF_M = float(os.getenv("GRASP_APPROACH_BACKOFF_M", "0.15"))  # 抓取前沿手指方向后退对齐
 TOP_APPROACH_BACKOFF_M = 0.15  # 上面抓时先在抓取轴线上退 15cm 再直线前进
 LOW_Z_APPROACH_SPEED = 60
@@ -160,10 +270,16 @@ PLACE_RETURN_MAX_Z_MM = float(os.getenv("PLACE_RETURN_MAX_Z_MM", "820"))  # 回�
 # 调试开关: 屏蔽手, 只测试手眼标定 + 机械臂走位
 SKIP_HAND = os.getenv("SKIP_HAND", "0").strip().lower() in ("1", "true", "yes", "on")
 # YOLO 显示/输出阈值。抓取现场默认放宽到 0.7，避免框不上。
-DETECT_CONF_THRESHOLD = float(os.getenv("DETECT_CONF_THRESHOLD", "0.7"))
+DETECT_CONF_THRESHOLD = float(os.getenv("DETECT_CONF_THRESHOLD", "0.55"))
+# POPMART 两个新品类在 best.engine 里置信度偏低，单独放宽阈值
+POPMART_CLASS_IDS = {
+    int(part) for part in os.getenv("POPMART_CLASS_IDS", "37,38").split(",") if part.strip().isdigit()
+}
+POPMART_CONF_THRESHOLD = float(os.getenv("POPMART_CONF_THRESHOLD", "0.30"))
 # 透明矿泉水/塑料瓶在复杂光照下置信度会明显偏低，只对饮料类单独放宽。
-WATER_CONF_THRESHOLD = float(os.getenv("WATER_CONF_THRESHOLD", "0.52"))
-DRINK_CLASS_IDS = set(range(70, 78)) | set(range(80, 87))
+WATER_CONF_THRESHOLD = float(os.getenv("WATER_CONF_THRESHOLD", "0.45"))
+# best1/best 的饮料类别就是 0-18（旧 70+/80+ 是历史数据集编号，已不适用）
+DRINK_CLASS_IDS = set(range(0, 19))
 # 当前默认使用电流反馈柔性抓取；原侧抓/上抓固定手势仍可通过 HAND_GRASP_MODE=bottle/auto 保留。
 HAND_GRASP_MODE = os.getenv("HAND_GRASP_MODE", "flex").lower()
 HAND_BACKEND = os.getenv(
@@ -177,7 +293,7 @@ LHAND_DOBOT_CONTROL = os.getenv("LHAND_DOBOT_CONTROL", "compact").strip().lower(
 # ── 第 7 关节：串口舵机（FTcontrol 协议）──
 # 层板观察位 / 放置过渡点 / 放置点 / 收起 都保持 SERVO_HOLD_ANGLE；
 # 抓取阶段转到 SERVO_GRASP_ANGLE，并等待到位后再继续。
-SERVO_HOLD_ANGLE = float(os.getenv("SERVO_HOLD_ANGLE", "180"))
+SERVO_HOLD_ANGLE = float(os.getenv("SERVO_HOLD_ANGLE", "150"))
 SERVO_GRASP_ANGLE = os.getenv("SERVO_GRASP_ANGLE", "360").strip()
 SERVO_WAIT_TIMEOUT = float(os.getenv("SERVO_WAIT_TIMEOUT", "1.5"))
 _servo = None
@@ -235,7 +351,7 @@ LAYER_ENTRY_STARTUP = "startup"
 LAYER_ENTRY_UNKNOWN = "unknown"
 TARGET_DEPTH_REFINE_RADIUS_PX = int(os.getenv("TARGET_DEPTH_REFINE_RADIUS_PX", "10"))
 TARGET_DEPTH_REFINE_MAX_DELTA_M = float(os.getenv("TARGET_DEPTH_REFINE_MAX_DELTA_M", "0.08"))
-DEPTH_GUARD_ENABLE = os.getenv("DEPTH_GUARD_ENABLE", "1").lower() in ("1", "true", "yes", "on")
+DEPTH_GUARD_ENABLE = os.getenv("DEPTH_GUARD_ENABLE", "0").lower() in ("1", "true", "yes", "on")
 DEPTH_GUARD_STRIDE = int(os.getenv("DEPTH_GUARD_STRIDE", "8"))
 DEPTH_GUARD_CLEARANCE_M = float(os.getenv("DEPTH_GUARD_CLEARANCE_M", "0.002"))
 DEPTH_GUARD_HAND_BOX_SHRINK_M = float(os.getenv("DEPTH_GUARD_HAND_BOX_SHRINK_M", "0.005"))
@@ -2159,6 +2275,7 @@ def main():
     camera = RealSenseCamera(width=640, height=480, fps=30)
     _repo_root = os.environ.get("GRASP_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     _recognition_dir = os.environ.get("GRASP_RECOGNITION_DIR", os.path.join(_repo_root, "识别"))
+    # 双模型: 饮料 best1, 零食 best(只取 class_id >= SNACK_CLASS_MIN_ID)
     default_model_path = os.path.join(_recognition_dir, "best1.engine")
     if not os.path.exists(default_model_path):
         default_model_path = os.path.join(_recognition_dir, "best.engine")
@@ -2178,7 +2295,10 @@ def main():
         model_path=model_path,
         mapping_path=os.environ.get("SHELF_MAPPING_PATH", os.path.join(_recognition_dir, "shelf_mapping.yaml")),
         conf_threshold=DETECT_CONF_THRESHOLD,
-        class_conf_thresholds={cls_id: WATER_CONF_THRESHOLD for cls_id in DRINK_CLASS_IDS},
+        class_conf_thresholds={
+            **{cls_id: WATER_CONF_THRESHOLD for cls_id in DRINK_CLASS_IDS},
+            **{cls_id: POPMART_CONF_THRESHOLD for cls_id in POPMART_CLASS_IDS},
+        },
         use_ocr=False,
         aux_model_path=aux_model_path or None,
         aux_class_min_id=aux_class_min_id,
@@ -2414,11 +2534,20 @@ def main():
             latest_failure_image = None
             _clear_failure_diagnostic()
 
+            # 识别前先把手腕转到抓取角, 拍照/识别时手已是抓取姿态
+            servo_grasp()
+
             # ── 获取当前法兰位姿 ──
             flange_pose = arm.get_pose()
             print(f"当前法兰: ({flange_pose[0]:.0f}, {flange_pose[1]:.0f}, {flange_pose[2]:.0f})mm "
                   f"rpy=({flange_pose[3]:.0f}, {flange_pose[4]:.0f}, {flange_pose[5]:.0f})")
             transformer.set_flange(flange_pose)
+
+            # ── 识别前先让动态曝光收敛一次 ──
+            try:
+                camera.tune_exposure_before_capture()
+            except AttributeError:
+                pass
 
             # ── 多帧择优拍照：快速连拍 N 帧, 按光照评分选最佳 ──
             frame_limit = DETECTION_CAPTURE_FRAMES
@@ -2538,6 +2667,8 @@ def main():
                 if SHELF_GRASP_AUTO_ONCE:
                     raise RuntimeError("前端自动模式无法确定目标")
                 continue
+            # 抓取点统一用检测框左侧线的中点（配合 EDGE_MIDPOINT_GRASP_ENABLE）
+            edge = "left"
             target_tracks = [
                 t for t in tracks
                 if t["class_id"] == target.class_id and _bbox_iou(t["bbox"], target.bbox) >= DETECTION_STABILITY_IOU
@@ -2569,14 +2700,24 @@ def main():
             print(f"抓取点 ({grip_mode}): ({wx:.3f}, {wy:.3f}, {wz:.3f})m")
             latest_failure_image = _draw_failure_diagnostic(best_img, detections, target, grip_pixel)
 
-            if grip_mode.endswith("_side") and not EDGE_MIDPOINT_GRASP_ENABLE:
+            if grip_mode.endswith("_side"):
                 if is_non_drink(target):
-                    corrected_pixel, original_clearance_m, bottom_clearance_m = (
-                        clamp_side_grasp_pixel_to_safe_clearance(
-                            target, grip_pixel, camera.fy,
+                    if grasp_group_for(target) == "chip":
+                        band_min, band_max, band_low = (
+                            CHIP_SIDE_GRASP_MIN_HEIGHT_M,
+                            CHIP_SIDE_GRASP_MAX_HEIGHT_M,
+                            CHIP_SIDE_GRASP_LOW_TARGET_HEIGHT_M,
+                        )
+                    else:
+                        band_min, band_max, band_low = (
                             NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M,
                             NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M,
                             NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M,
+                        )
+                    corrected_pixel, original_clearance_m, bottom_clearance_m = (
+                        clamp_side_grasp_pixel_to_safe_clearance(
+                            target, grip_pixel, camera.fy,
+                            band_min, band_max, band_low,
                         )
                     )
                 else:
@@ -2615,8 +2756,12 @@ def main():
                     print(f"  [抓点硬纠偏] 更新抓取点: ({wx:.3f}, {wy:.3f}, {wz:.3f})m")
                 else:
                     if is_non_drink(target):
-                        band_min = NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M
-                        band_max = NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M
+                        if grasp_group_for(target) == "chip":
+                            band_min = CHIP_SIDE_GRASP_MIN_HEIGHT_M
+                            band_max = CHIP_SIDE_GRASP_MAX_HEIGHT_M
+                        else:
+                            band_min = NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M
+                            band_max = NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M
                     else:
                         band_min = SIDE_GRASP_MIN_HEIGHT_M
                         band_max = SIDE_GRASP_MAX_HEIGHT_M
@@ -2665,11 +2810,26 @@ def main():
             # ── 根据自动判定的抓取模式选择偏移参数 ──
             is_side_grasp = "side" in grip_mode
             if is_side_grasp:
-                grasp_offset_m = (
-                    NON_DRINK_SIDE_GRASP_OFFSET_M
-                    if is_non_drink(target)
-                    else SIDE_GRASP_OFFSET_M
-                )
+                target_name = str(getattr(target, "class_name", "") or "").strip()
+                target_group = grasp_group_for(target)
+                if target_name in MINISO_GRASP_NAMES:
+                    grasp_offset_m = MINISO_GRASP_OFFSET_M
+                elif target_name in BAICHUN_GRASP_NAMES:
+                    grasp_offset_m = BAICHUN_GRASP_OFFSET_M
+                elif target_name in BUCKET_GRASP_NAMES:
+                    grasp_offset_m = BUCKET_GRASP_OFFSET_M
+                elif target_name in OREO_GRASP_NAMES:
+                    grasp_offset_m = OREO_GRASP_OFFSET_M
+                elif target_group == "chip":
+                    grasp_offset_m = CHIP_GRASP_OFFSET_M
+                elif is_non_drink(target):
+                    grasp_offset_m = (
+                        NECK_GRASP_OFFSET_M
+                        if target_group == "neck"
+                        else NON_DRINK_SIDE_GRASP_OFFSET_M
+                    )
+                else:
+                    grasp_offset_m = SIDE_GRASP_OFFSET_M
             else:
                 grasp_offset_m = TOP_GRASP_OFFSET_M
             grip_label = "侧面抓" if is_side_grasp else "上面抓"
@@ -2903,7 +3063,6 @@ def main():
             # ========================================================
             # ── 执行 ──
             print("\n执行抓取动作...")
-            servo_grasp()
 
             # 1. 张开手
             if not SKIP_HAND:
@@ -3026,20 +3185,26 @@ def main():
             grasp_succeeded = SKIP_HAND
             if not SKIP_HAND:
                 if HAND_GRASP_MODE in ("flex", "flexible", "current"):
-                    non_drink_grip = is_non_drink(target)
+                    grasp_group = grasp_group_for(target)
+                    flex_env = {
+                        "chip": CHIP_AERO_FLEX_ENV,
+                        "puff": PUFF_AERO_FLEX_ENV,
+                        "neck": NECK_AERO_FLEX_ENV,
+                    }.get(grasp_group)
                     saved_env = {}
-                    if non_drink_grip:
-                        saved_env = {key: os.environ.get(key) for key in NON_DRINK_AERO_FLEX_ENV}
-                        os.environ.update(NON_DRINK_AERO_FLEX_ENV)
+                    if flex_env:
+                        saved_env = {key: os.environ.get(key) for key in flex_env}
+                        os.environ.update(flex_env)
                         print(
-                            "  [非饮料] 薯片柔性参数: "
-                            f"delta={NON_DRINK_AERO_FLEX_ENV['AERO_FLEX_PROFILE_DELTA_MA']}mA, "
-                            f"extra_close={NON_DRINK_AERO_FLEX_ENV['AERO_FLEX_EXTRA_CLOSE']}°"
+                            f"  [非饮料/{grasp_group}] 柔性参数: "
+                            f"delta={flex_env['AERO_FLEX_PROFILE_DELTA_MA']}mA, "
+                            f"consecutive={flex_env['AERO_FLEX_CONSECUTIVE']}, "
+                            f"extra_close={flex_env['AERO_FLEX_EXTRA_CLOSE']}°"
                         )
                     try:
                         grasp_succeeded = hand.flexible_close()
                     finally:
-                        if non_drink_grip:
+                        if flex_env:
                             for key, old_value in saved_env.items():
                                 if old_value is None:
                                     os.environ.pop(key, None)
@@ -3059,7 +3224,12 @@ def main():
 
             # 5. 抓后先向上抬升，离开层板边缘后再水平后退
             if grasp_succeeded:
-                lift_mm = float(os.getenv("GRASP_LIFT_MM", "55"))
+                lift_mm = float(os.getenv("GRASP_LIFT_MM", "65"))
+                lift_target_name = str(getattr(target, "class_name", "") or "").strip()
+                if lift_target_name in BUCKET_GRASP_NAMES:
+                    lift_mm += BUCKET_GRASP_LIFT_EXTRA_MM
+                elif not is_non_drink(target):
+                    lift_mm += DRINK_GRASP_LIFT_EXTRA_MM
                 lift_speed = int(os.getenv("GRASP_LIFT_SPEED", "60"))
                 try:
                     lift_base = arm.get_pose()

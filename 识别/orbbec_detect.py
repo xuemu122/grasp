@@ -8,6 +8,7 @@ import yaml
 import time
 import json
 import argparse
+import os
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional, Dict, Tuple
@@ -15,6 +16,18 @@ from typing import Optional, Dict, Tuple
 from ultralytics import YOLO
 
 # EasyOCR 只在显式启用时延迟加载，默认识别流程不引入 OCR 开销。
+
+
+# 彩色相机软件动态曝光（CAMERA_EXPOSURE_MODE=adaptive 时生效）
+# 参数与 f26b137 版本保持一致
+CAMERA_ADAPT_TARGET = float(os.getenv("CAMERA_ADAPT_TARGET", "110"))
+CAMERA_ADAPT_DEADBAND = float(os.getenv("CAMERA_ADAPT_DEADBAND", "15"))
+CAMERA_ADAPT_INTERVAL_S = float(os.getenv("CAMERA_ADAPT_INTERVAL_S", "60"))
+CAMERA_EXPOSURE_MIN = float(os.getenv("CAMERA_EXPOSURE_MIN", "100"))
+CAMERA_EXPOSURE_MAX = float(os.getenv("CAMERA_EXPOSURE_MAX", "15000"))
+CAMERA_ADAPT_STEP_PERIODIC = float(os.getenv("CAMERA_ADAPT_STEP_PERIODIC", "2.0"))
+CAMERA_ADAPT_STEP_PRECAPTURE = float(os.getenv("CAMERA_ADAPT_STEP_PRECAPTURE", "3.0"))
+CAMERA_ADAPT_PRECAPTURE_ITERS = max(1, int(os.getenv("CAMERA_ADAPT_PRECAPTURE_ITERS", "4")))
 
 
 # ============================================================
@@ -43,6 +56,11 @@ class RealSenseCamera:
         self.use_sdk = False
         self._connected = False
         self._depth_scale = None  # RealSense depth_units (m/raw)
+        self._color_sensor = None
+        self._color_sensor_name = None
+        self._exposure_us = float(os.getenv("CAMERA_EXPOSURE_US", "3000"))
+        self._last_adapt_at = 0.0
+        self._exposure_mode = "auto"
         # 相机内参（像素单位）
         self.fx = self.DEFAULT_FX
         self.fy = self.DEFAULT_FY
@@ -69,12 +87,102 @@ class RealSenseCamera:
             self.use_sdk = True
             self._connected = True
 
-            # 启用自动曝光 + 暖机（让曝光稳定）
+            # Apply explicitly requested color-sensor settings before warming up.
             try:
-                sensor = self._pipeline.get_active_profile().get_device().query_sensors()[1]  # color sensor
-                sensor.set_option(rs.option.enable_auto_exposure, True)
-            except:
-                pass
+                sensors = self._pipeline.get_active_profile().get_device().query_sensors()
+
+                def is_color_sensor(item):
+                    try:
+                        return any(
+                            profile.stream_type() == rs.stream.color
+                            for profile in item.get_stream_profiles()
+                        )
+                    except Exception:
+                        return False
+
+                sensor = next(
+                    (item for item in sensors
+                     if is_color_sensor(item)
+                     and item.supports(rs.option.enable_auto_exposure)),
+                    None,
+                )
+                if sensor is None:
+                    sensor = next(
+                        (item for item in sensors
+                         if item.supports(rs.camera_info.name)
+                         and any(token in item.get_info(rs.camera_info.name).lower()
+                                 for token in ("rgb", "color", "colour"))
+                         and item.supports(rs.option.enable_auto_exposure)),
+                        None,
+                    )
+                if sensor is None:
+                    raise RuntimeError("无法依据彩色流配置或传感器名称确认彩色传感器")
+                self._color_sensor = sensor
+                try:
+                    self._color_sensor_name = sensor.get_info(rs.camera_info.name)
+                except Exception:
+                    self._color_sensor_name = "unknown"
+
+                def set_option(option, value, label):
+                    if not sensor.supports(option):
+                        print(f"[相机][警告] 彩色传感器不支持 {label}")
+                        return False
+                    option_range = sensor.get_option_range(option)
+                    bounded = min(max(float(value), option_range.min), option_range.max)
+                    if bounded != float(value):
+                        print(f"[相机][警告] {label}={value} 超出范围，使用 {bounded:g}")
+                    sensor.set_option(option, bounded)
+                    return True
+
+                auto_exposure_raw = os.getenv("CAMERA_AUTO_EXPOSURE")
+                auto_exposure = (
+                    auto_exposure_raw.strip().lower() not in ("0", "false", "no", "off")
+                    if auto_exposure_raw is not None else True
+                )
+                mode_raw = os.getenv("CAMERA_EXPOSURE_MODE")
+                exposure_mode = (mode_raw.strip().lower() if mode_raw is not None
+                                 else ("auto" if auto_exposure else "manual"))
+                if exposure_mode == "adaptive":
+                    auto_exposure = False
+                self._exposure_mode = exposure_mode
+                if not set_option(rs.option.enable_auto_exposure, auto_exposure,
+                                  "自动曝光"):
+                    raise RuntimeError("彩色传感器不支持自动曝光控制")
+                if not auto_exposure:
+                    if not set_option(rs.option.exposure,
+                                      float(os.getenv("CAMERA_EXPOSURE_US", str(self._exposure_us))),
+                                      "曝光(us)"):
+                        raise RuntimeError("彩色传感器不支持手动曝光")
+                    try:
+                        self._exposure_us = float(sensor.get_option(rs.option.exposure))
+                    except Exception:
+                        pass
+
+                auto_wb_raw = os.getenv("CAMERA_AUTO_WB")
+                if auto_wb_raw is not None:
+                    auto_wb = auto_wb_raw.strip().lower() not in ("0", "false", "no", "off")
+                    if not set_option(rs.option.enable_auto_white_balance, auto_wb,
+                                      "自动白平衡"):
+                        raise RuntimeError("彩色传感器不支持自动白平衡控制")
+                if os.getenv("CAMERA_GAIN") is not None:
+                    if not set_option(rs.option.gain, float(os.environ["CAMERA_GAIN"]), "增益"):
+                        raise RuntimeError("彩色传感器不支持增益控制")
+
+                print("[相机] 彩色传感器=%s 参数: mode=%s auto_exposure=%s exposure_us=%s auto_wb=%s gain=%s" % (
+                    self._color_sensor_name,
+                    exposure_mode,
+                    auto_exposure,
+                    os.getenv("CAMERA_EXPOSURE_US", "%.0f" % self._exposure_us),
+                    os.getenv("CAMERA_AUTO_WB", "default"),
+                    os.getenv("CAMERA_GAIN", "default"),
+                ))
+                if exposure_mode == "adaptive":
+                    print("[相机] 软件动态曝光已启用: target=%.0f±%.0f 间隔=%.0fs 曝光范围=%.0f..%.0fus" % (
+                        CAMERA_ADAPT_TARGET, CAMERA_ADAPT_DEADBAND,
+                        CAMERA_ADAPT_INTERVAL_S, CAMERA_EXPOSURE_MIN, CAMERA_EXPOSURE_MAX),
+                        flush=True)
+            except Exception as e:
+                print(f"[相机][警告] 未能完整应用彩色传感器参数: {e}")
             for _ in range(30):
                 frames = self._pipeline.wait_for_frames()
                 self._align.process(frames)
@@ -150,6 +258,7 @@ class RealSenseCamera:
 
             # RealSense bgr8 格式直接得到 numpy (BGR)，无需转换
             color_img = np.asanyarray(color_frame.get_data())
+            self._maybe_adapt_exposure(color_img)
 
             depth_img = None
             if depth_frame:
@@ -195,6 +304,130 @@ class RealSenseCamera:
         z = depth_m
         return (x, y, z)
 
+    def sensor_settings(self) -> Dict[str, Optional[float]]:
+        """Return requested and read-back color-sensor settings for experiment logs."""
+        result = {
+            "backend": "realsense" if self.use_sdk else "opencv",
+            "sensor_name": self._color_sensor_name,
+            "auto_exposure": None,
+            "exposure_us": None,
+            "auto_white_balance": None,
+            "gain": None,
+        }
+        if not self.use_sdk or self._color_sensor is None:
+            return result
+        try:
+            import pyrealsense2 as rs
+            sensor = self._color_sensor
+            options = {
+                "auto_exposure": rs.option.enable_auto_exposure,
+                "exposure_us": rs.option.exposure,
+                "auto_white_balance": rs.option.enable_auto_white_balance,
+                "gain": rs.option.gain,
+            }
+            for key, option in options.items():
+                if sensor.supports(option):
+                    result[key] = float(sensor.get_option(option))
+        except Exception as exc:
+            result["readback_error"] = str(exc)
+        return result
+
+    def set_exposure_us(self, exposure_us: float) -> float:
+        """Set manual color-camera exposure and return the sensor read-back value."""
+        if not self.use_sdk or self._color_sensor is None:
+            raise RuntimeError("手动曝光调节要求已识别的RealSense彩色传感器")
+        import pyrealsense2 as rs
+        sensor = self._color_sensor
+        if not sensor.supports(rs.option.enable_auto_exposure) or not sensor.supports(rs.option.exposure):
+            raise RuntimeError("彩色传感器不支持手动曝光")
+        sensor.set_option(rs.option.enable_auto_exposure, 0.0)
+        option_range = sensor.get_option_range(rs.option.exposure)
+        bounded = min(max(float(exposure_us), option_range.min), option_range.max)
+        if bounded != float(exposure_us):
+            print("[相机][警告] 曝光请求值 %.1f 超出范围 [%.1f, %.1f]，使用 %.1f" % (
+                exposure_us, option_range.min, option_range.max, bounded), flush=True)
+        sensor.set_option(rs.option.exposure, bounded)
+        actual_auto = float(sensor.get_option(rs.option.enable_auto_exposure))
+        actual_exposure = float(sensor.get_option(rs.option.exposure))
+        if actual_auto != 0.0:
+            raise RuntimeError("关闭自动曝光失败，传感器回读值为 %s" % actual_auto)
+        self._exposure_us = actual_exposure
+        self._last_adapt_at = time.monotonic()
+        return actual_exposure
+
+    def _brightness_stats(self, color_img):
+        v = cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)[:, :, 2]
+        return float(v.mean()), float((v >= 245).mean())
+
+    def _apply_exposure_from_mean(self, mean_v, max_factor=None, sat_ratio=0.0):
+        """高光优先的曝光控制：先压过曝，无过曝时再看平均亮度。"""
+        import pyrealsense2 as rs
+
+        if max_factor is None:
+            max_factor = CAMERA_ADAPT_STEP_PERIODIC
+        if sat_ratio >= 0.10:
+            factor = 0.45
+        elif sat_ratio >= 0.03:
+            factor = 0.70
+        elif sat_ratio >= 0.01:
+            factor = 0.85
+        elif sat_ratio <= 0.005 and mean_v < 60:
+            factor = 1.15
+        elif abs(mean_v - CAMERA_ADAPT_TARGET) <= CAMERA_ADAPT_DEADBAND:
+            return False
+        else:
+            factor = (CAMERA_ADAPT_TARGET / max(mean_v, 1.0)) ** 0.7
+            factor = max(0.85, min(1.25, factor))
+        factor = max(1.0 / max_factor, min(max_factor, factor))
+        old = self._exposure_us
+        new = max(CAMERA_EXPOSURE_MIN, min(CAMERA_EXPOSURE_MAX, old * factor))
+        if abs(new - old) < max(5.0, old * 0.02):
+            return False
+        self._color_sensor.set_option(rs.option.exposure, float(new))
+        self._exposure_us = float(new)
+        print("[相机][自适应] mean_v=%.0f sat=%.1f%% 曝光 %.0f→%.0fus (x%.2f)" % (
+            mean_v, sat_ratio * 100.0, old, new, new / max(old, 1e-6)), flush=True)
+        return True
+
+    def _maybe_adapt_exposure(self, color_img):
+        """adaptive 模式：最多每 CAMERA_ADAPT_INTERVAL_S 秒调整一次曝光。"""
+        if self._exposure_mode != "adaptive" or self._color_sensor is None or color_img is None:
+            return
+        now = time.monotonic()
+        if now - self._last_adapt_at < CAMERA_ADAPT_INTERVAL_S:
+            return
+        self._last_adapt_at = now
+        try:
+            mean_v, sat_ratio = self._brightness_stats(color_img)
+            self._apply_exposure_from_mean(
+                mean_v, max_factor=CAMERA_ADAPT_STEP_PERIODIC, sat_ratio=sat_ratio)
+        except Exception as exc:
+            print(f"[相机][自适应][警告] 调整曝光失败: {exc}", flush=True)
+
+    def tune_exposure_before_capture(self, iters=None):
+        """识别/拍照前快速收敛曝光，允许更大的单次调整幅度（adaptive 模式）。"""
+        if self._exposure_mode != "adaptive" or self._color_sensor is None:
+            return
+        if iters is None:
+            iters = CAMERA_ADAPT_PRECAPTURE_ITERS
+        try:
+            for _ in range(max(1, iters)):
+                # 丢掉曝光生效前的旧帧，避免用滞后画面来回震荡
+                for _ in range(2):
+                    self.read()
+                time.sleep(0.05)
+                color_img, _ = self.read()
+                if color_img is None:
+                    break
+                mean_v, sat_ratio = self._brightness_stats(color_img)
+                if not self._apply_exposure_from_mean(
+                        mean_v, max_factor=CAMERA_ADAPT_STEP_PRECAPTURE, sat_ratio=sat_ratio):
+                    break
+                time.sleep(0.05)
+            self._last_adapt_at = time.monotonic()
+        except Exception as exc:
+            print(f"[相机][自适应][警告] 拍照前调整失败: {exc}", flush=True)
+
     def release(self):
         self._connected = False
         if self._pipeline:
@@ -204,6 +437,8 @@ class RealSenseCamera:
                 pass
             self._pipeline = None
             self._align = None
+        self._color_sensor = None
+        self._color_sensor_name = None
         if self.cap_color:
             self.cap_color.release()
 

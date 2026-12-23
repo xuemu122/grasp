@@ -355,7 +355,7 @@ class AeroGripper:
         joints = tuple(sorted(int(idx) for idx in joints))
         if not joints or os.getenv("AERO_HOLD_TIGHTEN_ENABLE", "1").lower() not in ("1", "true", "yes", "on"):
             return None
-        min_extra_ma = float(os.getenv("AERO_HOLD_MIN_EXTRA_MA", str(max(60.0, contact_delta_ma * 0.55))))
+        min_extra_ma = float(os.getenv("AERO_HOLD_MIN_EXTRA_MA", str(max(40.0, contact_delta_ma * 0.45))))
         normal_step = float(os.getenv("AERO_HOLD_TIGHTEN_STEP", os.getenv("AERO_FLEX_STEP", "3")))
         joint1_step = max(
             0.1,
@@ -535,8 +535,8 @@ class AeroGripper:
             sample_delay = float(os.getenv("AERO_FLEX_SAMPLE_DELAY", "0"))
             min_cmd = float(os.getenv("AERO_FLEX_MIN_CMD", "15"))
             consecutive = max(1, int(os.getenv("AERO_FLEX_CONSECUTIVE", "2")))
-            extra_close = float(os.getenv("AERO_FLEX_EXTRA_CLOSE", "8"))
-            profile_delta_ma = float(os.getenv("AERO_FLEX_PROFILE_DELTA_MA", "180"))
+            extra_close = float(os.getenv("AERO_FLEX_EXTRA_CLOSE", "9"))
+            profile_delta_ma = float(os.getenv("AERO_FLEX_PROFILE_DELTA_MA", "200"))
             profile_window_deg = float(os.getenv("AERO_FLEX_PROFILE_WINDOW_DEG", "6"))
             delta_ma = float(os.getenv("AERO_FLEX_DELTA_MA", "180"))
             abs_ma = float(os.getenv("AERO_FLEX_ABS_MA", "650"))

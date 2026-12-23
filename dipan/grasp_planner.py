@@ -8,11 +8,12 @@ import numpy as np
 
 TARGET_ROI_Y_MIN = int(os.getenv("TARGET_ROI_Y_MIN", "85"))
 TARGET_ROI_Y_MAX = int(os.getenv("TARGET_ROI_Y_MAX", "430"))
-SIDE_GRASP_MIN_HEIGHT_M = float(os.getenv("SIDE_GRASP_MIN_HEIGHT_M", "0.09"))
-SIDE_GRASP_MAX_HEIGHT_M = float(os.getenv("SIDE_GRASP_MAX_HEIGHT_M", "0.15"))
+# 饮料侧抓保持东支原有标定值 (0.08~0.11, 无额外抬高)
+SIDE_GRASP_MIN_HEIGHT_M = float(os.getenv("SIDE_GRASP_MIN_HEIGHT_M", "0.093"))
+SIDE_GRASP_MAX_HEIGHT_M = float(os.getenv("SIDE_GRASP_MAX_HEIGHT_M", "0.11"))
 SIDE_GRASP_LOW_TARGET_HEIGHT_M = float(os.getenv("SIDE_GRASP_LOW_TARGET_HEIGHT_M", "0.068"))
 SIDE_GRASP_LOWER_SHIFT_M = float(os.getenv("SIDE_GRASP_LOWER_SHIFT_M", "0.015"))
-SIDE_GRASP_HEIGHT_OFFSET_M = float(os.getenv("SIDE_GRASP_HEIGHT_OFFSET_M", "0.015"))
+SIDE_GRASP_HEIGHT_OFFSET_M = float(os.getenv("SIDE_GRASP_HEIGHT_OFFSET_M", "0.0"))
 
 
 def _env_str_set(name, default=""):
@@ -31,15 +32,31 @@ def _env_int_set(name):
 
 # 非饮料类单独一套侧抓参数（默认复制当前饮料侧抓参数，可用 NON_DRINK_* 单独调）
 NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M = float(os.getenv(
-    "NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M", str(SIDE_GRASP_MIN_HEIGHT_M)))
+    "NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M", "0.093"))
 NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M = float(os.getenv(
-    "NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M", str(SIDE_GRASP_MAX_HEIGHT_M)))
+    "NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M", "0.15"))
 NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M = float(os.getenv(
-    "NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M", str(SIDE_GRASP_LOW_TARGET_HEIGHT_M)))
+    "NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M", "0.068"))
 NON_DRINK_SIDE_GRASP_LOWER_SHIFT_M = float(os.getenv(
     "NON_DRINK_SIDE_GRASP_LOWER_SHIFT_M", str(SIDE_GRASP_LOWER_SHIFT_M)))
 NON_DRINK_SIDE_GRASP_HEIGHT_OFFSET_M = float(os.getenv(
-    "NON_DRINK_SIDE_GRASP_HEIGHT_OFFSET_M", str(SIDE_GRASP_HEIGHT_OFFSET_M)))
+    "NON_DRINK_SIDE_GRASP_HEIGHT_OFFSET_M", "0.015"))
+# 薯片类单独一套侧抓高度（最低点 7.5cm），可用 CHIP_* 单独调
+CHIP_GRASP_CLASS_NAMES = {
+    part.strip()
+    for part in os.getenv(
+        "NON_DRINK_CHIP_NAMES",
+        "浪味仙,趣多多饼干（咖啡味）,趣多多饼干(咖啡味),乐事薯片（番茄味）,乐事薯片(番茄味),"
+        "亲亲虾条,乐事薯片（岩烧海苔味）,乐事薯片(岩烧海苔味),乐事薯片 岩烧海苔味",
+    ).split(",")
+    if part.strip()
+}
+CHIP_SIDE_GRASP_MIN_HEIGHT_M = float(os.getenv(
+    "CHIP_SIDE_GRASP_MIN_HEIGHT_M", "0.075"))
+CHIP_SIDE_GRASP_MAX_HEIGHT_M = float(os.getenv(
+    "CHIP_SIDE_GRASP_MAX_HEIGHT_M", str(NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M)))
+CHIP_SIDE_GRASP_LOW_TARGET_HEIGHT_M = float(os.getenv(
+    "CHIP_SIDE_GRASP_LOW_TARGET_HEIGHT_M", str(NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M)))
 # 非饮料抓取点取检测框中间（X/Y 可分别关闭）
 NON_DRINK_GRASP_CENTER_X = os.getenv("NON_DRINK_GRASP_CENTER_X", "1").lower() in ("1", "true", "yes", "on")
 NON_DRINK_GRASP_CENTER_Y = os.getenv("NON_DRINK_GRASP_CENTER_Y", "1").lower() in ("1", "true", "yes", "on")
@@ -47,7 +64,17 @@ NON_DRINK_GRASP_CENTER_Y = os.getenv("NON_DRINK_GRASP_CENTER_Y", "1").lower() in
 NON_DRINK_CLASS_IDS = _env_int_set("NON_DRINK_CLASS_IDS")
 NON_DRINK_CLASS_NAMES = _env_str_set(
     "NON_DRINK_CLASS_NAMES",
-    "浪味仙,乐事薯片（岩烧海苔味）,乐事薯片(岩烧海苔味),乐事薯片 岩烧海苔味",
+    "浪味仙,乐事薯片（岩烧海苔味）,乐事薯片(岩烧海苔味),乐事薯片 岩烧海苔味,"
+    "趣多多饼干（咖啡味）,趣多多饼干(咖啡味),乐事薯片（番茄味）,乐事薯片(番茄味),"
+    "乐事薯片桶装（番茄味）,乐事薯片桶装(番茄味),亲亲虾条,丹芙巧克力脆,"
+    "奥利奥可可脆（爆汁草莓味）,奥利奥可可脆(爆汁草莓味),"
+    "奥利奥可可酥（熔岩巧克力味）,奥利奥可可酥(熔岩巧克力味),"
+    "奥利奥可可酥（爆汁草莓味）,奥利奥可可酥(爆汁草莓味),"
+    "奥利奥薄脆（原味）,奥利奥薄脆(原味),"
+    "奥利奥薄脆（酸甜草莓味）,奥利奥薄脆(酸甜草莓味),"
+    "好丽友派（巧克力味）,好丽友派(巧克力味),百醇（红酒巧克力味）,百醇(红酒巧克力味),"
+    "旺旺雪饼,名创优品Bululu经典盲盒,旺旺仙贝,"
+    "啃啃烤鸭脖（黑鸭味）,啃啃烤鸭脖(黑鸭味)",
 )
 NON_DRINK_CATEGORIES = {
     value.lower()
@@ -78,7 +105,7 @@ ALLOW_NO_DEPTH_GRASP = os.getenv("ALLOW_NO_DEPTH_GRASP", "0").lower() in ("1", "
 FORCE_SIDE_GRASP = os.getenv("FORCE_SIDE_GRASP", "1").lower() in ("1", "true", "yes", "on")
 # Use the midpoint of the selected vertical bbox edge.  This preserves the
 # side-grasp geometry while avoiding the old height shift toward the shelf.
-EDGE_MIDPOINT_GRASP_ENABLE = os.getenv("EDGE_MIDPOINT_GRASP_ENABLE", "0").lower() in ("1", "true", "yes", "on")
+EDGE_MIDPOINT_GRASP_ENABLE = os.getenv("EDGE_MIDPOINT_GRASP_ENABLE", "1").lower() in ("1", "true", "yes", "on")
 
 
 def side_grasp_bottom_clearance_m(det, grip_pixel, fy):
@@ -585,6 +612,12 @@ def is_non_drink(det):
     return bool(category) and category in NON_DRINK_CATEGORIES
 
 
+def is_chip_item(det):
+    """True for chip/crisp snack classes that use the chip grasp height band."""
+    class_name = str(getattr(det, "class_name", "") or "").strip()
+    return bool(class_name) and class_name in CHIP_GRASP_CLASS_NAMES
+
+
 def plan_edge_grasp(det, edge, transformer, flange_pose, fx=390.4, camera=None, depth_img=None):
     """
     边缘抓取:
@@ -612,7 +645,14 @@ def plan_edge_grasp(det, edge, transformer, flange_pose, fx=390.4, camera=None, 
     print(f"  盒宽: {pixel_w}px → {real_w*100:.1f}cm, 盒高: {pixel_h}px → {real_h*100:.1f}cm")
 
     non_drink = is_non_drink(det)
-    if non_drink:
+    chip_item = non_drink and is_chip_item(det)
+    if chip_item:
+        side_min_h = CHIP_SIDE_GRASP_MIN_HEIGHT_M
+        side_max_h = CHIP_SIDE_GRASP_MAX_HEIGHT_M
+        side_low_h = CHIP_SIDE_GRASP_LOW_TARGET_HEIGHT_M
+        side_lower_shift = NON_DRINK_SIDE_GRASP_LOWER_SHIFT_M
+        side_height_offset = NON_DRINK_SIDE_GRASP_HEIGHT_OFFSET_M
+    elif non_drink:
         side_min_h = NON_DRINK_SIDE_GRASP_MIN_HEIGHT_M
         side_max_h = NON_DRINK_SIDE_GRASP_MAX_HEIGHT_M
         side_low_h = NON_DRINK_SIDE_GRASP_LOW_TARGET_HEIGHT_M
