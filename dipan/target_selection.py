@@ -13,6 +13,13 @@ import numpy as np
 TARGET_ALIAS_GROUPS = (
     ("褪黑素", "melatonin", "ths"),
     ("雪碧", "sprite", "xuebi", "xue bi"),
+    # 乐事袋装薯片：模型容易把番茄味/岩烧海苔味互认，两种口味视为可互换目标
+    (
+        "乐事薯片（岩烧海苔味）", "乐事薯片(岩烧海苔味)", "乐事薯片 岩烧海苔味", "乐事薯片岩烧海苔味",
+        "乐事薯片（番茄味）", "乐事薯片(番茄味)", "乐事薯片 番茄味", "乐事薯片番茄味",
+        "岩烧", "岩烧海苔", "岩烧海苔味",
+        "番茄", "番茄味",
+    ),
 )
 
 
@@ -22,13 +29,18 @@ def normalize_target_text(value) -> str:
     return re.sub(r"\s+", "", str(value).strip().lower())
 
 
-def target_query_tokens(query: str):
+def _base_target_tokens(query: str):
     parts = re.split(r"[,，;；]+", query or "")
     tokens = set()
     for part in parts:
         token = normalize_target_text(part)
         if token:
             tokens.add(token)
+    return tokens
+
+
+def target_query_tokens(query: str):
+    tokens = _base_target_tokens(query)
     for group in TARGET_ALIAS_GROUPS:
         normalized_group = {normalize_target_text(item) for item in group}
         if tokens & normalized_group:
@@ -119,17 +131,28 @@ def detection_label(det):
     return f"{name}(id={class_id}, conf={conf:.2f})"
 
 
-def filter_detections_by_target_query(detections: Sequence, query: str):
-    tokens = target_query_tokens(query)
-    if not tokens:
-        return list(detections)
-
+def _match_detections_by_tokens(detections: Sequence, tokens):
     matched = []
     for det in detections:
         haystack = [normalize_target_text(v) for v in detection_identity_values(det)]
         if any(token in value or value in token for token in tokens for value in haystack if value):
             matched.append(det)
     return matched
+
+
+def filter_detections_by_target_query(detections: Sequence, query: str):
+    base_tokens = _base_target_tokens(query)
+    if not base_tokens:
+        return list(detections)
+
+    # 先按原词精确匹配；没有命中时再用别名组兜底（如番茄味 ↔ 岩烧海苔味互认）
+    matched = _match_detections_by_tokens(detections, base_tokens)
+    if matched:
+        return matched
+    alias_tokens = target_query_tokens(query) - base_tokens
+    if not alias_tokens:
+        return []
+    return _match_detections_by_tokens(detections, alias_tokens)
 
 
 def print_target_filter_result(query: str, detections, matched):

@@ -168,9 +168,9 @@ OREO_GRASP_NAMES = _name_set(
 # 鸭脖 / 盲盒 / 百醇单独调; 先复制饮料的 xyz 偏移
 NECK_GRASP_OFFSET_M = (-0.130, -0.087, 0.008)  # 非盒装往右 0.5cm
 # 薯片类: 在饮料偏移基础上往右 0.5cm
-CHIP_GRASP_OFFSET_M = (-0.130, -0.076, 0.008)
+CHIP_GRASP_OFFSET_M = (-0.130, -0.076, -0.007)  # 薯片往下 1.5cm（原 Z=+0.008 → -0.007）
 # 盲盒单独调: 现在往右 2cm
-MINISO_GRASP_OFFSET_M = (-0.132, -0.082, 0.008)  # 非盒装往右 0.5cm
+MINISO_GRASP_OFFSET_M = (-0.132, -0.082, -0.012)  # 盲盒往下 2cm（原 Z=+0.008 → -0.012）
 # 百醇: 在非饮料偏移基础上向后 0.3cm, 再往前 0.2cm (净 +0.1cm)
 BAICHUN_GRASP_OFFSET_M = (-0.1055, -0.087, 0.008)  # 百醇再往后 0.5cm
 # 桶装薯片: 在非饮料偏移基础上往前 1cm, 抓后多抬 0.5cm
@@ -266,6 +266,10 @@ PLACE_TRANSITION_CP = os.getenv("PLACE_TRANSITION_CP", "60")       # 过渡点�
 PLACE_SMOOTH_TRANSITION = os.getenv("PLACE_SMOOTH_TRANSITION", "0").lower() in ("1", "true", "yes", "on")
 PLACE_RETURN_CLEARANCE_MM = float(os.getenv("PLACE_RETURN_CLEARANCE_MM", "140"))  # 放置后回层的安全抬高量
 PLACE_RETURN_MAX_Z_MM = float(os.getenv("PLACE_RETURN_MAX_Z_MM", "820"))  # 回层抬高上限, 避免高位不可达
+# 放置动作: 到位后手腕转到 PLACE_WRIST_ANGLE 松手, 沿基座 -Z 下降 PLACE_DOWN_MM, 松手后先抬回再收起
+PLACE_WRIST_ANGLE = float(os.getenv("PLACE_WRIST_ANGLE", "100"))
+PLACE_DOWN_MM = float(os.getenv("PLACE_DOWN_MM", "60"))
+PLACE_DOWN_SPEED = int(os.getenv("PLACE_DOWN_SPEED", "60"))
 
 # 调试开关: 屏蔽手, 只测试手眼标定 + 机械臂走位
 SKIP_HAND = os.getenv("SKIP_HAND", "0").strip().lower() in ("1", "true", "yes", "on")
@@ -1529,12 +1533,38 @@ def finish_pick_cycle(arm: "DobotArm", hand: Optional[object], current_layer_idx
     if not go_to_place_point(arm, visit_transition=not held_at_transition):
         print("  [停止] 前往放置点失败, 停在当前位置, 不继续后续订单")
         return False
+    # 到位后先转手腕到放置角再松手; 然后沿基座 Z 向下放置, 松手后先抬回再回程(回程时 servo_hold 非阻塞转回保持角)
+    servo_set_angle(PLACE_WRIST_ANGLE, "放置", wait=True)
+    place_pose = None
+    try:
+        place_pose = [float(value) for value in arm.get_pose()]
+    except Exception as exc:
+        print(f"  [放置][警告] 读取放置点位姿失败, 不做下降/抬回: {exc}")
+    place_down_ok = False
+    if place_pose is not None and PLACE_DOWN_MM > 0:
+        down_z = place_pose[2] - PLACE_DOWN_MM
+        print(f"  [放置] 沿基座Z向下 {PLACE_DOWN_MM:.0f}mm: Z={place_pose[2]:.0f} → {down_z:.0f}mm ...")
+        if arm.movel(place_pose[0], place_pose[1], down_z,
+                     place_pose[3], place_pose[4], place_pose[5],
+                     speed=PLACE_DOWN_SPEED, allow_low_z=down_z < 50.0):
+            place_down_ok = True
+            time.sleep(MOTION_SETTLE_S)
+        else:
+            print("  [放置][警告] 向下运动失败, 在当前位置松手")
     if hand_ok:
         hand.open()
         print(f"  灵巧手 → 张开，等待 {HAND_OPEN_WAIT_S:.1f}s ...")
         time.sleep(HAND_OPEN_WAIT_S)
     else:
         time.sleep(MOTION_SETTLE_S)
+    if place_down_ok and place_pose is not None:
+        print(f"  [放置] 松手后先抬回 Z={place_pose[2]:.0f}mm ...")
+        if not arm.movel(place_pose[0], place_pose[1], place_pose[2],
+                         place_pose[3], place_pose[4], place_pose[5],
+                         speed=PLACE_DOWN_SPEED, allow_low_z=place_pose[2] < 50.0):
+            print("  [放置][警告] 抬回原位失败, 继续收起流程")
+        else:
+            time.sleep(MOTION_SETTLE_S)
     print("[流程] 商品已放置，开始收起机械臂")
     if not go_to_stow_pose(arm):
         print("  [停止] 商品已放置，但机械臂收起失败")
@@ -3263,6 +3293,14 @@ def main():
             time.sleep(GRASP_SETTLE_S)
 
             if not grasp_succeeded:
+                # 空抓/闭合失败: 退回观察位前先把灵巧手张开, 不要捏着空手回去
+                if not SKIP_HAND and hand is not None:
+                    try:
+                        hand.open()
+                        print("  [抓取失败] 返回观察位前张开灵巧手")
+                        time.sleep(MOTION_SETTLE_S)
+                    except Exception as exc:
+                        print(f"  [抓取失败][警告] 张开灵巧手失败: {exc}")
                 # Only failed grabs return to the original layer for a safe retry.
                 # A successful grab goes straight to placement; the next order
                 # will select its own layer or stow before changing shelves.
